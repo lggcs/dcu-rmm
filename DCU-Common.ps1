@@ -23,8 +23,8 @@ Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 
 # --- Identity / versions -------------------------------------------------------
-$script:DcuScriptVersion = '1.0.0'
-$script:DcuPolicyVersion = '2026-12-04.1'
+$script:DcuScriptVersion = '1.0.1'
+$script:DcuPolicyVersion = '2026-12-04.2'
 $script:DcuSchemaVersion = 1
 
 if (-not $PSScriptRoot) { $PSScriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path }
