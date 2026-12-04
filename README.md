@@ -101,6 +101,9 @@ installing process's environment.
 | `dcuUpdateSeverity` | `critical,security` | Firmware and `AppSec` lane: passed to dcu-cli `-updateSeverity` |
 | `dcuDriverSeverity` | `critical,security,recommended` | Driver lane (and `NetworkApply`): drivers get Recommended fixes, firmware does not |
 | `dcuBiosPassword` | empty | Optional. Never logged, never written to state, never passed empty |
+| `dcuEncryptionKey` | empty | Optional. Key for the encrypted pair; used only when no plaintext password is set |
+| `dcuEncryptedPassword` | empty | Optional. Blob from `/generateencryptedpassword`, paired with `dcuEncryptionKey` |
+| `dcuEncryptedPasswordFile` | empty | Optional. File holding the blob; used when no inline blob is set |
 | `dcuWifiProfile` | empty | WLAN profile for the reconnect guard; discovered if empty |
 | `dcuProbeHost` | empty | Post-apply reachability probe target |
 | `dcuProbePort` | `443` | Probe port |
@@ -184,7 +187,7 @@ reader sees the old or the new file and never a torn one).
 | Field | Meaning |
 |---|---|
 | `result` | `Current`, `Deferred`, `Staged`, `Failed` |
-| `reason` | Machine-readable cause (`NoAC`, `OutsideWindow`, `RebootPending`, `Busy`, `DCMSDown`, `NeedsBiosPassword`, `HeldByPolicy`, `FlashNotLanded`, `NetworkUnreachable`, ...) |
+| `reason` | Machine-readable cause (`NoAC`, `OutsideWindow`, `RebootPending`, `Busy`, `DCMSDown`, `NeedsBiosPassword`, `BiosPasswordRejected`, `CredentialIncomplete`, `CredentialUndecodable`, `HeldByPolicy`, `FlashNotLanded`, `NetworkUnreachable`, ...) |
 | `staged` | `target`, `attempts`, `firstSeenUtc`, `rebootRequestedUtc`. The only latch in the design |
 | `held` | Packages removed by policy, with category and severity |
 | `power`, `installed`, `pendingReboot` | Last observed facts, for publishing |

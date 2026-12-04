@@ -159,6 +159,9 @@ function Get-DcuConfig {
         BiosMinBattery    = [int](Get-DcuSetting -Name 'dcuBiosMinBattery'   -Default '30')
         DriverMinBattery  = [int](Get-DcuSetting -Name 'dcuDriverMinBattery' -Default '20')
         BiosPassword      = Get-DcuSetting -Name 'dcuBiosPassword'      -Default ''
+        EncryptionKey     = Get-DcuSetting -Name 'dcuEncryptionKey'     -Default ''
+        EncryptedPassword = Get-DcuSetting -Name 'dcuEncryptedPassword' -Default ''
+        EncryptedPasswordFile = Get-DcuSetting -Name 'dcuEncryptedPasswordFile' -Default ''
         UpdateSeverity    = Get-DcuSetting -Name 'dcuUpdateSeverity'    -Default 'critical,security'
         DriverSeverity    = Get-DcuSetting -Name 'dcuDriverSeverity'    -Default 'critical,security,recommended'
         AllowReboot       = ((Get-DcuSetting -Name 'dcuAllowReboot' -Default 'no') -in @('yes', 'true', '1'))
@@ -400,7 +403,7 @@ function Get-DcuInventory {
         LidActionDc    = $lidDc
         PowerModes     = $powerModes
         HoldActive     = Test-DcuHoldActive
-        CredentialSet  = (-not [string]::IsNullOrWhiteSpace($config['BiosPassword']))
+        CredentialSet  = ((Get-DcuPasswordMaterial -Config $config).Mode -notin @('none', 'incomplete'))
         WindowInside   = (Test-DcuWindow -Start $config['WindowStart'] -End $config['WindowEnd'])
         Scheme         = $scheme
     }
@@ -905,6 +908,49 @@ function Get-DcuHeldSummary {
 }
 
 # ==============================================================================
+# BIOS credential resolution
+# ==============================================================================
+function Get-DcuPasswordMaterial {
+    # Two channels, and dcu-cli 5.7.2 keeps them on different verbs: plaintext
+    # -biosPassword belongs to /configure (the engine registers it, then runs
+    # /applyUpdates), while the encrypted pair is an /applyUpdates option and
+    # needs no /configure step. Measured 2026-12-04; see the engine header.
+    #
+    # Returns Mode = none | plaintext | encrypted-string | encrypted-file |
+    # incomplete, plus Args, a hashtable ready to splat onto Invoke-DcuEngine.
+    # Plaintext wins when both channels are configured: that is what tenants
+    # already run, and the engine prefers it anyway, so never send both.
+    param([hashtable]$Config)
+
+    $bios = [string]$Config['BiosPassword']
+    $key  = [string]$Config['EncryptionKey']
+    $blob = [string]$Config['EncryptedPassword']
+    $file = [string]$Config['EncryptedPasswordFile']
+
+    # Whitespace-only material is absent, never empty: dcu-cli clears a stored
+    # password when handed -biosPassword="".
+    if (-not [string]::IsNullOrWhiteSpace($bios)) {
+        return @{ Mode = 'plaintext'; Args = @{ BiosPassword = $bios.Trim() } }
+    }
+    if ([string]::IsNullOrWhiteSpace($key) -and [string]::IsNullOrWhiteSpace($blob) -and [string]::IsNullOrWhiteSpace($file)) {
+        return @{ Mode = 'none'; Args = @{} }
+    }
+    if ([string]::IsNullOrWhiteSpace($key)) {
+        return @{ Mode = 'incomplete'; Args = @{}; Error = 'Encrypted password supplied without dcuEncryptionKey.' }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($blob)) {
+        return @{ Mode = 'encrypted-string'; Args = @{ EncryptionKey = $key.Trim(); EncryptedPassword = $blob.Trim() } }
+    }
+    if ([string]::IsNullOrWhiteSpace($file)) {
+        return @{ Mode = 'incomplete'; Args = @{}; Error = 'dcuEncryptionKey supplied without dcuEncryptedPassword or dcuEncryptedPasswordFile.' }
+    }
+    if (-not (Test-Path -Path $file -PathType Leaf)) {
+        return @{ Mode = 'incomplete'; Args = @{}; Error = "dcuEncryptedPasswordFile not found: $file" }
+    }
+    return @{ Mode = 'encrypted-file'; Args = @{ EncryptionKey = $key.Trim(); EncryptedPasswordFile = $file.Trim() } }
+}
+
+# ==============================================================================
 # Engine invocation (child process; the engine stays the only BitLocker authority)
 # ==============================================================================
 function Invoke-DcuEngine {
@@ -913,6 +959,9 @@ function Invoke-DcuEngine {
         [string[]]$UpdateSeverity = @('critical', 'security'),
         [string[]]$DeviceCategory = @(),
         [string]$BiosPassword = '',
+        [string]$EncryptionKey = '',
+        [string]$EncryptedPassword = '',
+        [string]$EncryptedPasswordFile = '',
         [switch]$SuspendOnly,
         [switch]$ResumeOnly,
         [string]$LogPath = ''
@@ -952,6 +1001,21 @@ function Invoke-DcuEngine {
             $escaped = $BiosPassword.Replace("'", "''")
             $parts += "-BiosPassword '$escaped'"
             $display += "-BiosPassword '<masked>'"
+        }
+        elseif (-not [string]::IsNullOrEmpty($EncryptionKey)) {
+            $escapedKey = $EncryptionKey.Replace("'", "''")
+            $parts += "-EncryptionKey '$escapedKey'"
+            $display += "-EncryptionKey '<masked>'"
+            if (-not [string]::IsNullOrEmpty($EncryptedPassword)) {
+                $escapedBlob = $EncryptedPassword.Replace("'", "''")
+                $parts += "-EncryptedPassword '$escapedBlob'"
+                $display += "-EncryptedPassword '<masked>'"
+            }
+            if (-not [string]::IsNullOrEmpty($EncryptedPasswordFile)) {
+                $escapedFile = $EncryptedPasswordFile.Replace("'", "''")
+                $parts += "-EncryptedPasswordFile '$escapedFile'"
+                $display += "-EncryptedPasswordFile '$EncryptedPasswordFile'"
+            }
         }
     }
     if ($SuspendOnly) { $parts += '-SuspendOnly'; $display += '-SuspendOnly' }

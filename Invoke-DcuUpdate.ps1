@@ -178,6 +178,15 @@ function Invoke-Worker {
         # a laptop woken only by this trigger still gets its old artifacts pruned.
         Remove-DcuStaleLogFiles -Days $config['LogRetentionDays']
 
+        # An incomplete credential pair is a configuration error, not something
+        # to discover mid-flash: refuse before the scan, the BitLocker suspension
+        # or any staging, and name the setting that is missing.
+        $cred = Get-DcuPasswordMaterial -Config $config
+        if ($cred.Mode -eq 'incomplete') {
+            Write-DcuLog "BIOS credential incomplete: $($cred.Error)" -Level ERROR
+            return (Save-DcuOutcome -State $state -Result 'Failed' -Reason 'CredentialIncomplete' -Detail $cred.Error -ExitCode 1 -Mode 'Worker')
+        }
+
         # E3: a staged host never re-scans or re-stages. Refresh the hold and
         # keep reporting reboot-required.
         if ($state['result'] -eq 'Staged') {
@@ -352,6 +361,15 @@ function Invoke-Worker {
 function Invoke-DcuFirmwareRun {
     param($State, [object[]]$Packages, [string[]]$Severity, $Config, [object[]]$Held = @(), $ArmedFlash = $null)
 
+    # One channel per run. The pair rides on /applyUpdates and needs no
+    # /configure step; plaintext goes through /configure. Resolving it here
+    # also lets the exit-7 classifier tell "no credential" from "refused".
+    $cred = Get-DcuPasswordMaterial -Config $Config
+    $credArgs = $cred.Args
+    if ($cred.Mode -ne 'none' -and $cred.Mode -ne 'incomplete') {
+        $State['biosPassword'] = 'provisioned'
+    }
+
     $allow = @(Get-DcuAllowList -Packages $Packages)
     if ($allow.Count -eq 0) {
         return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'HeldByPolicy' -Class 'firmware' -Mode 'Worker')
@@ -432,11 +450,11 @@ function Invoke-DcuFirmwareRun {
             $code = 3010
         }
         elseif ($passCategory) {
-            $code = Invoke-DcuEngine -UpdateType @('bios', 'firmware') -UpdateSeverity $Severity -DeviceCategory $allow -BiosPassword $Config['BiosPassword'] -LogPath $engineLog
+            $code = Invoke-DcuEngine -UpdateType @('bios', 'firmware') -UpdateSeverity $Severity -DeviceCategory $allow @credArgs -LogPath $engineLog
         }
         else {
             Write-DcuLog "Category filter omitted: ($($allow -join ',')) is not a dcu-cli -updateDeviceCategory value." -Level WARN
-            $code = Invoke-DcuEngine -UpdateType @('bios', 'firmware') -UpdateSeverity $Severity -BiosPassword $Config['BiosPassword'] -LogPath $engineLog
+            $code = Invoke-DcuEngine -UpdateType @('bios', 'firmware') -UpdateSeverity $Severity @credArgs -LogPath $engineLog
         }
     }
     finally {
@@ -504,14 +522,22 @@ function Invoke-DcuFirmwareRun {
     }
 
     if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('exit 7')) -ne '') {
-        if ([string]::IsNullOrWhiteSpace([string]$Config['BiosPassword'])) {
+        if ($cred.Mode -eq 'none') {
             $State['biosPassword'] = 'absent'
             Write-DcuLog "BIOS refused the run: password required but no credential provisioned." -Level WARN
             return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'NeedsBiosPassword' -Class 'firmware' -Mode 'Worker')
         }
         $State['biosPassword'] = 'rejected'
-        Write-DcuLog "BIOS rejected the provisioned credential." -Level ERROR
+        Write-DcuLog "BIOS rejected the provisioned credential ($($cred.Mode))." -Level ERROR
         return (Save-DcuOutcome -State $State -Result 'Failed' -Reason 'BiosPasswordRejected' -ExitCode 1 -Class 'firmware' -Mode 'Worker')
+    }
+
+    # The encrypted pair is decoded before the scan, so this is vault material
+    # that is corrupt, stale or built from another key - not a wrong password.
+    if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('cannot be decoded')) -ne '') {
+        $State['biosPassword'] = 'rejected'
+        Write-DcuLog "The encrypted BIOS credential could not be decoded; regenerate the pair from the same key and password (engine exit $code)." -Level ERROR
+        return (Save-DcuOutcome -State $State -Result 'Failed' -Reason 'CredentialUndecodable' -Detail 'dcu-cli exit 2501' -ExitCode 1 -Class 'firmware' -Mode 'Worker')
     }
 
     if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('Unhandled exit code 5')) -ne '') {
