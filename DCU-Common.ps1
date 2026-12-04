@@ -159,8 +159,11 @@ function Test-DcuWindow {
         $to   = [TimeSpan]::Parse($End,   [Globalization.CultureInfo]::InvariantCulture)
     }
     catch {
-        Write-DcuLog "Window '$Start-$End' is not parseable; treating as inside." -Level WARN
-        return $true
+        # Fail closed. An unparseable tenant value used to read as "inside",
+        # which would let a BIOS flash run at noon; refusing the run surfaces
+        # the bad value in state.json (Deferred/OutsideWindow) instead.
+        Write-DcuLog "Window '$Start-$End' is not parseable; refusing to run (OutsideWindow)." -Level ERROR
+        return $false
     }
     $now = (Get-Date).TimeOfDay
     if ($from -eq $to) { return $true }
@@ -174,8 +177,10 @@ function Get-DcuWindowRemainingMinutes {
         $to = [datetime]::ParseExact($End.Trim(), 'HH:mm', [System.Globalization.CultureInfo]::InvariantCulture)
     }
     catch {
-        # An unparseable window must not block work the window gate already allowed.
-        return 1440
+        # Defence in depth: the gate fails closed on the same value, so this is
+        # only reachable if a future caller skips it. Never grant headroom for
+        # a window that could not be read.
+        return 0
     }
     $now = Get-Date
     $close = $now.Date.AddHours($to.Hour).AddMinutes($to.Minute)
