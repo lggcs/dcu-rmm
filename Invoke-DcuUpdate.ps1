@@ -201,6 +201,11 @@ function Invoke-Worker {
         $state['installed']['dcu'] = [string]$inv['Dcu']['Version']
         $state['installed']['appCode'] = [string]$inv['Dcu']['AppCode']
         $state['installed']['bios'] = [string]$inv['SmbiosVersion']
+        $state['provenance']['dcuVersion'] = [string]$inv['Dcu']['Version']
+        $enginePath = Join-Path $Root 'dell-update.ps1'
+        if (Test-Path -Path $enginePath -PathType Leaf) {
+            $state['provenance']['engineSha256'] = (Get-FileHash -Path $enginePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
 
         # DCU bootstrap (bundle-first; -NoDownload unless the tenant opts out).
         $dcu = $inv['Dcu']
@@ -355,6 +360,10 @@ function Invoke-DcuFirmwareRun {
     if ($code -eq 0) {
         $null = Restore-DcuHold
         $State['holdArmed'] = $false
+        if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('No updates found')) -ne '') {
+            $State['applied'] = @()
+            return (Save-DcuOutcome -State $State -Result 'Current' -Detail 'no package matched the severity filter' -ExitCode 0 -Class 'firmware' -Mode 'Worker')
+        }
         $State['applied'] = @($Packages | ForEach-Object { [string]$_.Name })
         return (Save-DcuOutcome -State $State -Result 'Current' -ExitCode 0 -Class 'firmware' -Mode 'Worker')
     }
@@ -414,6 +423,12 @@ function Invoke-DcuDriverRun {
     }
 
     if ($code -eq 0 -or $code -eq 3010) {
+        if ($code -eq 0 -and (Find-DcuEngineMarker -LogPath $engineLog -Patterns @('No updates found')) -ne '') {
+            # dcu-cli exit 500 mapped to success: the severity filter selected
+            # nothing, so the plan was never applied.
+            $State['applied'] = @()
+            return (Save-DcuOutcome -State $State -Result 'Current' -Detail 'no package matched the severity filter' -ExitCode 0 -Class 'driver' -Mode 'Worker')
+        }
         $State['applied'] = @($Packages | ForEach-Object { [string]$_.Name })
         return (Save-DcuOutcome -State $State -Result 'Current' -ExitCode $code -Class 'driver' -Mode 'Worker')
     }
