@@ -16,7 +16,7 @@ implementation; where the two differ, the differences are listed at the bottom.
 
 | File | Role |
 |---|---|
-| `Invoke-DcuUpdate.ps1` | Entry point. Six modes. Takes the mutex, decides one class, writes `state.json`. |
+| `Invoke-DcuUpdate.ps1` | Entry point. Seven modes. Takes the mutex, decides one class, writes `state.json`. |
 | `DCU-Common.ps1` | Dot-sourced helpers: logging, state, power, hold, mutex, report parser, allow-list, engine call. |
 | `dell-update.ps1` | Engine (patched copy). The only code that touches BitLocker or calls `dcu-cli`. |
 | `Install-DCU.ps1` | Bootstraps DCU from the local payload (bundle first, no download). |
@@ -57,6 +57,7 @@ The payload installers are git-ignored and ship by file copy, not by git.
 | `Trigger` | `schtasks /run /tn DellFleet-Run`, nothing else. | no |
 | `Publish` | `state.json` to four Ninja custom fields and the status card. | no |
 | `NetworkApply` | Assisted lane: applies one held category (`-Category network|storage`) with the reconnect guard armed. | yes |
+| `AppSec` | Security-advisory lane: scan, then apply `-updateType application` at `dcuUpdateSeverity` (dcu-cli has no `security` device category, so severity is the selector). | yes |
 
 `Worker` and `Verify` are what the tasks call. Everything else is operator- or
 Ninja-side.
@@ -84,7 +85,8 @@ NinjaOne script variables arrive as environment variables. All are optional.
 | `dcuWindowEnd` | `05:59` | Window close |
 | `dcuBiosMinBattery` | `30` | Firmware floor when a battery exists |
 | `dcuDriverMinBattery` | `20` | Driver floor |
-| `dcuUpdateSeverity` | `critical,security` | Passed to dcu-cli `-updateSeverity` |
+| `dcuUpdateSeverity` | `critical,security` | Firmware and `AppSec` lane: passed to dcu-cli `-updateSeverity` |
+| `dcuDriverSeverity` | `critical,security,recommended` | Driver lane (and `NetworkApply`): drivers get Recommended fixes, firmware does not |
 | `dcuBiosPassword` | empty | Optional. Never logged, never written to state, never passed empty |
 | `dcuWifiProfile` | empty | WLAN profile for the reconnect guard; discovered if empty |
 | `dcuProbeHost` | empty | Post-apply reachability probe target |
@@ -108,6 +110,21 @@ eligible; if every eligible package is denied, the run defers `HeldByPolicy`.
 
 Denied packages are applied only through `-Mode NetworkApply`, invoked by a
 person, on AC, inside the window, with the reconnect guard armed.
+
+Severity is per class: firmware and the `AppSec` lane use `dcuUpdateSeverity`
+(`critical,security`), drivers and `NetworkApply` use `dcuDriverSeverity`
+(`critical,security,recommended`). Recommended driver fixes are therefore
+picked up without widening the firmware filter.
+
+Security applications (DSA advisories) are not in `Worker`'s type filter. They
+are applied by `-Mode AppSec`, which scans, skips the run when the report has no
+`class=application, category=security` package, and otherwise calls
+`-updateType application -updateSeverity <dcuUpdateSeverity>`. The report
+category `security` is **not** a valid `-updateDeviceCategory` value (dcu-cli
+5.7.2 accepts only `audio,video,network,storage,input,chipset,others`; passing
+`security` returns exit 107), so severity is the selector and the scan-side
+filter only decides whether to run. Trigger it from NinjaOne or by hand; it is
+not in the two SYSTEM tasks.
 
 ## State
 
@@ -171,13 +188,26 @@ Measured on the host, not assumed:
 - dcu-cli maps catalog `urgency=Urgent` onto `-updateSeverity=critical`. A scan
   filtered with `critical` returned exactly the one Urgent package; the same
   scan with `security` matched nothing and returned 500 with no report file.
-- With the default `critical,security`, this catalog selects no drivers at all
-  (touchpad, DPTF and ME are all Recommended). The run ends `Current` with
-  `applied: []` and `detail: no package matched the severity filter`. Widen
-  `dcuUpdateSeverity` per tenant if Recommended driver fixes are wanted.
-- The only Urgent package on this host is a type=Application security advisory
-  (DSA-2021-088). The type filter excludes it by design, so DSA coverage is a
-  policy decision separate from this worker.
+- With `critical,security`, this catalog selects no drivers at all (touchpad,
+  DPTF and ME are all Recommended). The run ends `Current` with `applied: []`
+  and `detail: no package matched the severity filter`. The driver lane now
+  defaults to `dcuDriverSeverity=critical,security,recommended`; verified by
+  argv with `optional` (no download) and left unexercised at the full
+  Recommended download.
+- `-updateDeviceCategory` accepts only
+  `audio,video,network,storage,input,chipset,others` (dcu-cli `/applyUpdates
+  -help`). The report category `Security` is not a filter value: passing
+  `-updateDeviceCategory=security` returns exit 107. The `AppSec` lane therefore
+  uses `-updateType application` plus severity, and the scan-side
+  `category=security` filter only decides whether to run.
+- `AppSec` applied DSA-2021-088 on the bench: exit 0, state `Current`,
+  `class: application`, `applied: {Dell Security Advisory Update -
+  DSA-2021-088}`. BitLocker was suspended and resumed by the engine around it.
+- The error-path marker checks compared a *command* with `-ne`, which
+  PowerShell parses as a parameter named `ne`. Every failure branch
+  (firmware/driver/AppSec) threw a binding error and exited 0 without writing
+  state. Fixed by parenthesizing the call; the AppSec run then recorded
+  `Failed/EngineError` honestly instead of vanishing.
 - A severity-filtered scan that matches nothing writes no report file, so 500
   there is indistinguishable from a network failure. The Worker scans
   unfiltered; only the engine's log-sniffed 500 path depends on the marker.
