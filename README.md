@@ -198,12 +198,14 @@ run is repaired on the next start rather than left holding sleep forever.
 
 ## Tasks
 
-Both run as SYSTEM, battery gates disabled, no execution time limit.
+Both run as SYSTEM, battery gates disabled, 2 h execution limit, 2 restarts at
+15 min (a non-zero exit does not trigger a restart - measured - so a deferral is
+not retried three times).
 
 | Task | Triggers | Mode |
 |---|---|---|
 | `DellFleet-Run` | startup, logon, Kernel-Power 105, TaskScheduler 108, every 4 h with 30 min random delay | `Worker` |
-| `DellFleet-Verify` | startup, Kernel-Power 105, TaskScheduler 108 | `Verify` |
+| `DellFleet-Verify` | startup + 2 min, Kernel-Power 105, TaskScheduler 108 | `Verify` |
 
 `Register-DcuTasks.ps1` also enables `Microsoft-Windows-TaskScheduler/Operational`;
 without it the 108 resume trigger never fires.
