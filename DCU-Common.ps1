@@ -448,8 +448,11 @@ function Restore-DcuHold {
         if ($null -eq $e) { continue }
         $sub = [string]$e['sub']
         $setting = [string]$e['setting']
+        $path = "HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\$scheme\$sub\$setting"
         if ($null -ne $e['ac']) { & powercfg /setacvalueindex $scheme $sub $setting ([int]$e['ac']) 2>$null }
+        elseif (Test-Path -Path $path) { Remove-ItemProperty -Path $path -Name 'ACSettingIndex' -ErrorAction SilentlyContinue }
         if ($null -ne $e['dc']) { & powercfg /setdcvalueindex $scheme $sub $setting ([int]$e['dc']) 2>$null }
+        elseif (Test-Path -Path $path) { Remove-ItemProperty -Path $path -Name 'DCSettingIndex' -ErrorAction SilentlyContinue }
     }
     $null = & powercfg /setactive $scheme 2>$null
     Remove-Item -Path $script:DcuHoldPath -Force -ErrorAction SilentlyContinue
@@ -545,7 +548,7 @@ function ConvertTo-DcuHashtable {
         foreach ($key in $InputObject.Keys) { $out[$key] = ConvertTo-DcuHashtable $InputObject[$key] }
         return $out
     }
-    if (($InputObject -is [System.Management.Automation.PSCustomObject]) -or ($InputObject.PSObject -and $InputObject.PSObject.Properties.Count -gt 0 -and $InputObject -isnot [string] -and $InputObject -isnot [System.ValueType] -and $InputObject -isnot [System.Collections.IEnumerable])) {
+    if ($InputObject -is [System.Management.Automation.PSCustomObject]) {
         $out = @{}
         foreach ($p in $InputObject.PSObject.Properties) { $out[$p.Name] = ConvertTo-DcuHashtable $p.Value }
         return $out
@@ -744,7 +747,7 @@ function Get-DcuHeldSummary {
             firstSeenUtc = $null
         }
     }
-    return $out
+    return ,$out
 }
 
 # ==============================================================================
