@@ -4,7 +4,7 @@
     Fleet entry point for Dell Command | Update on NinjaOne-managed laptops.
 
 .DESCRIPTION
-    One script, six modes. The scheduled task does the work; NinjaOne only
+    One script, seven modes. The scheduled task does the work; NinjaOne only
     triggers and publishes (FLEET-DEPLOYMENT-PLAN.md section 8).
 
       Preflight     Read-only inventory as JSON. No state change.
@@ -14,6 +14,8 @@
       Publish       state.json -> four Ninja custom fields.
       NetworkApply  Operator-invoked apply of one held category (network or
                     storage) with the reconnect guard armed.
+      AppSec        Operator/scheduled lane for Dell security advisories:
+                    -updateType application -updateDeviceCategory security.
 
     Exit codes: 0 current, 6 deferred, 1 failed, 2 DCU missing, 3010 staged.
 
@@ -26,7 +28,7 @@
 
 [CmdletBinding()]
 param(
-    [ValidateSet('Preflight', 'Worker', 'Verify', 'Trigger', 'Publish', 'NetworkApply')]
+    [ValidateSet('Preflight', 'Worker', 'Verify', 'Trigger', 'Publish', 'NetworkApply', 'AppSec')]
     [string]$Mode = 'Worker',
 
     [ValidateSet('network', 'storage')]
@@ -287,12 +289,14 @@ function Invoke-Worker {
 
         $severity = @($config['UpdateSeverity'] -split ',' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ -ne '' })
         if ($severity.Count -eq 0) { $severity = @('critical', 'security') }
+        $driverSeverity = @($config['DriverSeverity'] -split ',' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ -ne '' })
+        if ($driverSeverity.Count -eq 0) { $driverSeverity = @('critical', 'security') }
 
         if ($firmware.Count -gt 0 -and $biosReady) {
             return (Invoke-DcuFirmwareRun -State $state -Packages $firmware -Severity $severity -Config $config)
         }
         if ($drivers.Count -gt 0) {
-            return (Invoke-DcuDriverRun -State $state -Packages $drivers -Severity $severity -Config $config -BatteryPercent $batteryPct -HasBattery $hasBattery)
+            return (Invoke-DcuDriverRun -State $state -Packages $drivers -Severity $driverSeverity -Config $config -BatteryPercent $batteryPct -HasBattery $hasBattery)
         }
         if ($firmware.Count -gt 0) {
             Write-DcuLog "Firmware is owed but not eligible ($biosReason)." -Level WARN
@@ -378,7 +382,7 @@ function Invoke-DcuFirmwareRun {
         return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'NoAC' -Detail "engine exit $code, AC lost" -ExitCode 6 -Class 'firmware' -Mode 'Worker')
     }
 
-    if (Find-DcuEngineMarker -LogPath $engineLog -Patterns @('exit 7') -ne '') {
+    if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('exit 7')) -ne '') {
         if ([string]::IsNullOrWhiteSpace([string]$Config['BiosPassword'])) {
             $State['biosPassword'] = 'absent'
             Write-DcuLog "BIOS refused the run: password required but no credential provisioned." -Level WARN
@@ -389,11 +393,11 @@ function Invoke-DcuFirmwareRun {
         return (Save-DcuOutcome -State $State -Result 'Failed' -Reason 'BiosPasswordRejected' -ExitCode 1 -Class 'firmware' -Mode 'Worker')
     }
 
-    if (Find-DcuEngineMarker -LogPath $engineLog -Patterns @('Unhandled exit code 5') -ne '') {
+    if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('Unhandled exit code 5')) -ne '') {
         return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'RebootPending' -Detail 'dcu-cli exit 5' -ExitCode 6 -Class 'firmware' -Mode 'Worker')
     }
 
-    if (Find-DcuEngineMarker -LogPath $engineLog -Patterns @('Dell Client Management Service issue') -ne '') {
+    if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('Dell Client Management Service issue')) -ne '') {
         return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'DCMSDown' -Detail "engine exit $code" -ExitCode 6 -Class 'firmware' -Mode 'Worker')
     }
 
@@ -433,10 +437,10 @@ function Invoke-DcuDriverRun {
         return (Save-DcuOutcome -State $State -Result 'Current' -ExitCode $code -Class 'driver' -Mode 'Worker')
     }
 
-    if (Find-DcuEngineMarker -LogPath $engineLog -Patterns @('exit 6') -ne '') {
+    if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('exit 6')) -ne '') {
         return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'Busy' -Detail 'dcu-cli exit 6' -ExitCode 6 -Class 'driver' -Mode 'Worker')
     }
-    if (Find-DcuEngineMarker -LogPath $engineLog -Patterns @('Dell Client Management Service issue') -ne '') {
+    if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('Dell Client Management Service issue')) -ne '') {
         return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'DCMSDown' -Detail "engine exit $code" -ExitCode 6 -Class 'driver' -Mode 'Worker')
     }
     return (Save-DcuOutcome -State $State -Result 'Failed' -Reason 'EngineError' -Detail "engine exit $code" -ExitCode 1 -Class 'driver' -Mode 'Worker')
@@ -650,7 +654,7 @@ function Invoke-NetworkApply {
             }
         }
 
-        $severity = @($config['UpdateSeverity'] -split ',' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ -ne '' })
+        $severity = @($config['DriverSeverity'] -split ',' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ -ne '' })
         if ($severity.Count -eq 0) { $severity = @('critical', 'security') }
 
         Enter-DcuProcessHold
@@ -687,6 +691,87 @@ function Invoke-NetworkApply {
 }
 
 # ==============================================================================
+# AppSec (security advisory lane: type=application, category=security)
+# ==============================================================================
+function Invoke-AppSec {
+    $state = Read-DcuState
+    $config = Get-DcuConfig
+
+    if (-not (Enter-DcuMutex)) {
+        return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'Busy' -ExitCode 6 -Mode 'AppSec')
+    }
+
+    try {
+        $inv = Get-DcuInventory
+        if (-not (Test-DcuWindow -Start $config['WindowStart'] -End $config['WindowEnd'])) {
+            Write-DcuLog "Outside the local window ($($config['WindowStart'])-$($config['WindowEnd']))." -Level INFO
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'OutsideWindow' -ExitCode 6 -Mode 'AppSec')
+        }
+
+        $dcu = $inv['Dcu']
+        if (-not $dcu['CliPath']) {
+            return (Save-DcuOutcome -State $state -Result 'Failed' -Reason 'DcuMissing' -ExitCode 2 -Mode 'AppSec')
+        }
+
+        # Never reuse a report directory (same rule as Worker).
+        $reportDir = Join-Path $script:DcuLogRoot "scan-appsec-$($script:DcuRunStamp)"
+        if (Test-Path -Path $reportDir) { Remove-Item -Path $reportDir -Recurse -Force -ErrorAction SilentlyContinue }
+        $scanLog = Join-Path $script:DcuLogRoot "scan-appsec-$($script:DcuRunStamp).log"
+        $scanExit = Invoke-DcuScan -CliPath ([string]$dcu['CliPath']) -ReportDir $reportDir -LogPath $scanLog
+
+        $packages = @(Get-DcuPackageReport -ReportDir $reportDir)
+        if ($packages.Count -eq 0) {
+            if (Test-DcuScanNetworkFailure -Code $scanExit) {
+                return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'Network' -Detail "scan exit $scanExit" -ExitCode 6 -Mode 'AppSec')
+            }
+            return (Save-DcuOutcome -State $state -Result 'Current' -Detail 'scan produced no packages' -ExitCode 0 -Class 'application' -Mode 'AppSec')
+        }
+
+        $apps = @($packages | Where-Object { [string]$_.Class -eq 'application' -and [string]$_.Category -eq 'security' })
+        if ($apps.Count -eq 0) {
+            return (Save-DcuOutcome -State $state -Result 'Current' -Detail 'no security applications' -ExitCode 0 -Class 'application' -Mode 'AppSec')
+        }
+
+        $severity = @($config['UpdateSeverity'] -split ',' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ -ne '' })
+        if ($severity.Count -eq 0) { $severity = @('critical', 'security') }
+
+        Enter-DcuProcessHold
+        $engineLog = Join-Path $script:DcuLogRoot "engine-$($script:DcuRunStamp)-appsec.log"
+        try {
+            # dcu-cli has no "security" device category (accepted values are
+            # audio,video,network,storage,input,chipset,others), so the lane
+            # selects with -updateType application and severity. The scan-side
+            # filter above only decides whether there is anything to apply.
+            $code = Invoke-DcuEngine -UpdateType @('application') -UpdateSeverity $severity -LogPath $engineLog
+        }
+        finally {
+            Exit-DcuProcessHold
+        }
+
+        if ($code -eq 0 -or $code -eq 3010) {
+            if ($code -eq 0 -and (Find-DcuEngineMarker -LogPath $engineLog -Patterns @('No updates found')) -ne '') {
+                # exit 500 mapped to success: the severity filter selected nothing.
+                $state['applied'] = @()
+                return (Save-DcuOutcome -State $state -Result 'Current' -Detail 'no package matched the severity filter' -ExitCode 0 -Class 'application' -Mode 'AppSec')
+            }
+            $state['applied'] = @($apps | ForEach-Object { [string]$_.Name })
+            return (Save-DcuOutcome -State $state -Result 'Current' -ExitCode $code -Class 'application' -Mode 'AppSec')
+        }
+
+        if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('exit 6')) -ne '') {
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'Busy' -Detail 'dcu-cli exit 6' -ExitCode 6 -Class 'application' -Mode 'AppSec')
+        }
+        if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('Dell Client Management Service issue')) -ne '') {
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'DCMSDown' -Detail "engine exit $code" -ExitCode 6 -Class 'application' -Mode 'AppSec')
+        }
+        return (Save-DcuOutcome -State $state -Result 'Failed' -Reason 'EngineError' -Detail "engine exit $code" -ExitCode 1 -Class 'application' -Mode 'AppSec')
+    }
+    finally {
+        Exit-DcuMutex
+    }
+}
+
+# ==============================================================================
 # Main
 # ==============================================================================
 Write-DcuLog "=== Invoke-DcuUpdate mode=$Mode runId=$script:DcuRunId ==="
@@ -706,4 +791,5 @@ switch ($Mode) {
     'Trigger'      { exit (Invoke-Trigger) }
     'Publish'      { exit (Invoke-Publish) }
     'NetworkApply' { exit (Invoke-NetworkApply) }
+    'AppSec'       { exit (Invoke-AppSec) }
 }

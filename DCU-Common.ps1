@@ -126,6 +126,7 @@ function Get-DcuConfig {
         DriverMinBattery  = [int](Get-DcuSetting -Name 'dcuDriverMinBattery' -Default '20')
         BiosPassword      = Get-DcuSetting -Name 'dcuBiosPassword'      -Default ''
         UpdateSeverity    = Get-DcuSetting -Name 'dcuUpdateSeverity'    -Default 'critical,security'
+        DriverSeverity    = Get-DcuSetting -Name 'dcuDriverSeverity'    -Default 'critical,security,recommended'
         AllowReboot       = ((Get-DcuSetting -Name 'dcuAllowReboot' -Default 'no') -in @('yes', 'true', '1'))
         WifiProfile       = Get-DcuSetting -Name 'dcuWifiProfile'       -Default ''
         ProbeHost         = Get-DcuSetting -Name 'dcuProbeHost'         -Default ''

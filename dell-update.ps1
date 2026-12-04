@@ -575,12 +575,12 @@ switch ($exitCode) {
     }
     107 {
         # Dell's table: "While evaluating the command line parameters, one or
-        # more values provided to the specific option was invalid." In
-        # practice this fires for -outputlog paths DCU considers reserved -
-        # any path containing the substring "DCU" (case-insensitive) is
-        # rejected, including Dell's own install dir AND folder names like
-        # "DCUDeploy". The script's log root is Temp\BIOS-Update to avoid it.
-        Write-Log "DCU CLI: Invalid -outputlog path (exit 107). DCU rejected `"$dcuCliLog`" as a reserved folder (paths containing 'DCU' are rejected). Use -LogPath to point at a non-Dell folder, e.g. `$env:SystemDrive\Temp\BIOS-Update\dell-update.log." -Level ERROR
+        # more values provided to the specific option was invalid." Verified
+        # 2026-12-04 on 5.7.2: -updateDeviceCategory accepts only
+        # (audio,video,network,storage,input,chipset,others). A report
+        # category such as "security" is not a valid filter value and lands
+        # here, not on the -outputlog path.
+        Write-Log "DCU CLI: Invalid option value (exit 107). dcu-cli rejected an option value; -updateDeviceCategory accepts only (audio,video,network,storage,input,chipset,others). See $dcuCliLog" -Level ERROR
         Resume-AllBitLocker
         Exit 1
     }
