@@ -184,6 +184,11 @@ function Get-DcuPowerState {
         if ($null -ne $status) { $result.OnAc = ([int]$status -eq 2) }
         if ($null -ne $pct)    { $result.BatteryPercent = [int]$pct }
     }
+    else {
+        # No battery means a desktop or VM: mains power by definition. Without
+        # this the firmware gate sees OnAc=false and defers NoAC forever.
+        $result.OnAc = $true
+    }
     return $result
 }
 
