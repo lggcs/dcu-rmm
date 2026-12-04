@@ -483,9 +483,7 @@ function Save-DcuHold {
         owner         = 'Invoke-DcuUpdate'
         runId         = $script:DcuRunId
     }
-    $tmp = "$($script:DcuHoldPath).tmp"
-    Set-Content -Path $tmp -Value (ConvertTo-Json -InputObject $hold -Depth 8) -Encoding ASCII
-    Move-Item -Path $tmp -Destination $script:DcuHoldPath -Force
+    Write-DcuJsonFile -Path $script:DcuHoldPath -Object $hold -Depth 8
     Write-DcuLog "Sleep hold armed: scheme $scheme, expires in $Minutes min, $writes/8 writes accepted."
     return $true
 }
@@ -534,9 +532,7 @@ function Set-DcuHoldExpiry {
     if ($null -eq $hold) { return (Save-DcuHold -Minutes $Minutes) }
     $hold['expiresUtc'] = ConvertTo-DcuUtcString ((Get-Date).AddMinutes($Minutes))
     $hold['runId'] = $script:DcuRunId
-    $tmp = "$($script:DcuHoldPath).tmp"
-    Set-Content -Path $tmp -Value (ConvertTo-Json -InputObject $hold -Depth 8) -Encoding ASCII
-    Move-Item -Path $tmp -Destination $script:DcuHoldPath -Force
+    Write-DcuJsonFile -Path $script:DcuHoldPath -Object $hold -Depth 8
     Write-DcuLog "Sleep hold expiry refreshed to $Minutes min (staged host)."
     return $true
 }
@@ -583,11 +579,35 @@ function Exit-DcuMutex {
 # ==============================================================================
 function Read-DcuJsonFile {
     param([Parameter(Mandatory = $true)][string]$Path)
-    if (-not (Test-Path -Path $Path -PathType Leaf)) { return $null }
-    try {
-        $raw = Get-Content -Path $Path -Raw -ErrorAction Stop
+    # No File.Exists gate: a name in delete-pending (the instant File.Replace is
+    # swapping it) can report false although the file is there, and that would read
+    # as "no state" - which drops the Staged latch. Open and let the retry decide.
+    # Share delete so the writer can swap under this read; on NTFS our handle then
+    # keeps the old file alive and ReadToEnd still returns one complete snapshot.
+    # Get-Content opens with FileShare.Read, which blocks the replace outright.
+    $stream = $null
+    for ($i = 0; $i -lt 10; $i++) {
+        try {
+            # 7 = Read | Write | Delete
+            $stream = [System.IO.File]::Open($Path, 'Open', 'Read', [System.IO.FileShare]7)
+            break
+        }
+        catch {
+            $inner = $_.Exception
+            if ($null -ne $inner.InnerException) { $inner = $inner.InnerException }
+            if ($inner -is [System.IO.FileNotFoundException] -or $inner -is [System.IO.DirectoryNotFoundException]) { return $null }
+            Start-Sleep -Milliseconds 50
+        }
     }
-    catch { return $null }
+    if ($null -eq $stream) { return $null }
+    try {
+        $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8, $true)
+        try { $raw = $reader.ReadToEnd() }
+        finally { $reader.Dispose() }
+    }
+    finally {
+        if ($null -ne $stream) { $stream.Dispose() }
+    }
     if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
     try {
         $obj = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
@@ -662,12 +682,48 @@ function Read-DcuState {
     return $state
 }
 
+function Write-DcuJsonFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)]$Object,
+        [int]$Depth = 10
+    )
+    $tmp = "$Path.tmp"
+    $json = ConvertTo-Json -InputObject $Object -Depth $Depth
+    [System.IO.File]::WriteAllText($tmp, $json, [System.Text.Encoding]::ASCII)
+    if (-not [System.IO.File]::Exists($Path)) {
+        [System.IO.File]::Move($tmp, $Path)
+        return
+    }
+    # ReplaceFile is one atomic NTFS operation, so a reader - Ninja Publish, or the
+    # Worker taking over after a crash - sees the old file or the new one, never a
+    # torn one. Move-Item -Force is delete-then-move and leaves that window open.
+    $lastError = $null
+    for ($i = 0; $i -lt 5; $i++) {
+        try {
+            # [NullString]::Value, not $null: PowerShell binds $null to a string
+            # parameter as "", and File.Replace rejects an empty backup path with
+            # "The path is not of a legal form" - which sends every write down the
+            # non-atomic fallback while looking like a sharing violation.
+            [System.IO.File]::Replace($tmp, $Path, [NullString]::Value)
+            return
+        }
+        catch {
+            $lastError = $_.Exception.Message
+            Start-Sleep -Milliseconds 100
+        }
+    }
+    # An AV scanner or an open reader can hold the target. Losing the write is
+    # worse than a brief non-atomic copy, so fall back - and say so, because the
+    # atomicity guarantee is gone for this one write.
+    Write-DcuLog "Atomic replace of $Path failed ($lastError); fell back to a direct copy." -Level WARN
+    Copy-Item -LiteralPath $tmp -Destination $Path -Force
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+}
+
 function Save-DcuState {
     param([Parameter(Mandatory = $true)]$State)
-    $tmp = "$($script:DcuStatePath).tmp"
-    $json = ConvertTo-Json -InputObject $State -Depth 10
-    Set-Content -Path $tmp -Value $json -Encoding ASCII
-    Move-Item -Path $tmp -Destination $script:DcuStatePath -Force
+    Write-DcuJsonFile -Path $script:DcuStatePath -Object $State -Depth 10
 }
 
 function Save-DcuOutcome {

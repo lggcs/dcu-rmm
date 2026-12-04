@@ -172,7 +172,8 @@ again for it - re-running would download and stage the same capsule twice.
 
 ## State
 
-`C:\ProgramData\DellFleet\state.json`, written atomically (temp + move).
+`C:\ProgramData\DellFleet\state.json`, replaced atomically (`File.Replace`, so a
+reader sees the old or the new file and never a torn one).
 
 | Field | Meaning |
 |---|---|
