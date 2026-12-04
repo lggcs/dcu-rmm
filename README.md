@@ -184,7 +184,8 @@ Measured on the host, not assumed:
 
 ## Known limits
 
-- Not parsed or linted: no PowerShell engine on the authoring host.
+- Parsed on the bench host, PS 5.1.26100.9818 (2026-12-04). The authoring
+  harness has no PowerShell engine, so nothing here is linted, only parsed.
 - The report parser accepts category as element or attribute and falls back to
   `others`; it has never seen a real `DCUApplicableUpdates.xml` (T-P8 confirms).
 - `netsh wlan connect` is blocked for SYSTEM (Location consent). The guard uses
