@@ -132,7 +132,15 @@ $verifyAction = New-ScheduledTaskAction -Execute $psExe `
     -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$invokePath`" -Mode Verify -Root `"$Root`""
 
 $verifyTriggers = @()
-$verifyTriggers += New-ScheduledTaskTrigger -AtStartup
+# The Worker fires on the same boot, and whoever takes the mutex first does the
+# work. If the Worker wins, Verify logs "skipping this boot" and never retries,
+# so a flash that did land stays unreconciled until the next reboot while every
+# later run keeps reporting 3010. Two minutes lets the Worker's Staged branch
+# return (it scans nothing) before Verify asks for the mutex.
+$verifyBoot = New-ScheduledTaskTrigger -AtStartup
+try { $verifyBoot.Delay = 'PT2M' }
+catch { Write-Host 'Could not set Delay on DellFleet-Verify; it will race the Worker at boot.' }
+$verifyTriggers += $verifyBoot
 $verifyTriggers += (New-DcuEventTrigger -Subscription $resumeSubscription)
 $verifyTriggers += (New-DcuEventTrigger -Subscription $taskResumeSubscription)
 
