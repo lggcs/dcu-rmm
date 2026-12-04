@@ -60,6 +60,7 @@ The payload installers are git-ignored and ship by file copy, not by git.
 | `Publish` | `state.json` to four Ninja custom fields and the status card. | no |
 | `NetworkApply` | Assisted lane: applies one held category (`-Category network|storage`) with the reconnect guard armed. | yes |
 | `AppSec` | Security-advisory lane: scan, then apply `-updateType application` at `dcuUpdateSeverity` (dcu-cli has no `security` device category, so severity is the selector). | yes |
+| `Provision` | Agent-launched: read the BIOS password from the Ninja secure field, generate the encrypted pair, cache it for the task-spawned Worker. `-Clear` removes the cache. | yes |
 
 `Worker` and `Verify` are what the tasks call. Everything else is operator- or
 Ninja-side.
@@ -101,6 +102,7 @@ installing process's environment.
 | `dcuUpdateSeverity` | `critical,security` | Firmware and `AppSec` lane: passed to dcu-cli `-updateSeverity` |
 | `dcuDriverSeverity` | `critical,security,recommended` | Driver lane (and `NetworkApply`): drivers get Recommended fixes, firmware does not |
 | `dcuBiosPassword` | empty | Optional. Never logged, never written to state, never passed empty |
+| `dcuBiosPasswordField` | `dellBiosPassword` | Secure Custom Field `-Mode Provision` reads (falls back to `dcuBiosPassword` when the cmdlet or the field is absent) |
 | `dcuEncryptionKey` | empty | Optional. Key for the encrypted pair; used only when no plaintext password is set |
 | `dcuEncryptedPassword` | empty | Optional. Blob from `/generateencryptedpassword`, paired with `dcuEncryptionKey` |
 | `dcuEncryptedPasswordFile` | empty | Optional. File holding the blob; used when no inline blob is set |
@@ -109,6 +111,36 @@ installing process's environment.
 | `dcuProbePort` | `443` | Probe port |
 | `dcuInstallNoDownload` | `yes` | Bundle-first bootstrap from `-Root` |
 | `dcuAllowReboot` | `no` | Reserved and not consulted: the firmware path restarts the host itself when it stages inside the window |
+
+## BIOS credential
+
+The password does not need to reach the task's environment. `-Mode Provision`
+runs from a NinjaOne agent session, reads the Secure Custom Field
+(`dcuBiosPasswordField`, default `dellBiosPassword`, falling back to the plain
+`dcuBiosPassword` variable), asks dcu-cli to generate the encrypted pair and
+writes it to `C:\ProgramData\DellFleet\bios.secret`.
+
+- The field is the source of truth; the file is a cache. The task-spawned Worker
+  has no agent session and no `Ninja-Property-Get`, so the cache is what it reads.
+- The file holds DPAPI `LocalMachine` ciphertext: copied off the box, or restored
+  from a backup, it decrypts to nothing. `LocalMachine` is **not** per-user - any
+  local process can decrypt it - so the ACL is the boundary on the box
+  (`SYSTEM` + `Administrators`, inheritance cut; `C:\ProgramData` otherwise grants
+  `Users` read). A local administrator is out of scope for every option here.
+- Environment settings still win over the cache: `dcuBiosPassword` (plaintext,
+  two-step `/configure`) first, then `dcuEncryptionKey` +
+  `dcuEncryptedPassword`/`dcuEncryptedPasswordFile`. A *partial* pair reports
+  `CredentialIncomplete` rather than being patched over by a stored blob.
+- Rotation: edit the field; the next Provision regenerates the blob, reusing the
+  key already on disk. Decommission: `-Mode Provision -Clear`, or empty the
+  field and let the next Provision remove the cache.
+- A successful provision changes only `state.biosPassword`. `result`, `reason`
+  and `exitCode` keep describing the last update run; the next Worker re-evaluates
+  any credential failure that is still published.
+- `/generateencryptedpassword` only accepts `-password=`, and `-securePassword`
+  prompts, so the generator's command line carries the plaintext. That is the
+  agent-launched Provision process only - the Worker and the flash path never
+  see it.
 
 ## Apply policy
 
@@ -187,7 +219,7 @@ reader sees the old or the new file and never a torn one).
 | Field | Meaning |
 |---|---|
 | `result` | `Current`, `Deferred`, `Staged`, `Failed` |
-| `reason` | Machine-readable cause (`NoAC`, `OutsideWindow`, `RebootPending`, `Busy`, `DCMSDown`, `NeedsBiosPassword`, `BiosPasswordRejected`, `CredentialIncomplete`, `CredentialUndecodable`, `HeldByPolicy`, `FlashNotLanded`, `NetworkUnreachable`, ...) |
+| `reason` | Machine-readable cause (`NoAC`, `OutsideWindow`, `RebootPending`, `Busy`, `DCMSDown`, `NeedsBiosPassword`, `BiosPasswordRejected`, `CredentialIncomplete`, `CredentialUndecodable`, `CredentialSourceUnavailable`, `CredentialGenerate`, `HeldByPolicy`, `FlashNotLanded`, `NetworkUnreachable`, ...) |
 | `staged` | `target`, `attempts`, `firstSeenUtc`, `rebootRequestedUtc`. The only latch in the design |
 | `held` | Packages removed by policy, with category and severity |
 | `power`, `installed`, `pendingReboot` | Last observed facts, for publishing |
@@ -219,10 +251,16 @@ without it the 108 resume trigger never fires.
 2. `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Invoke-DcuUpdate.ps1 -Mode Preflight`
    Save the JSON. This is T-P1 and the first real parse of every file.
 3. `.\Register-DcuTasks.ps1` - creates both tasks and enables the log.
-4. `schtasks /run /tn DellFleet-Run`, or `-Mode Worker` directly while watching.
-5. `.\Invoke-DcuUpdate.ps1 -Mode Publish` - on a bare host the four fields are
+4. `.\Invoke-DcuUpdate.ps1 -Mode Provision` - on a tenant, from the agent session
+   that can read the field; on the bench, with `dcuBiosPassword` set for that one
+   process. Confirm `state.json` says `biosPassword: provisioned` and that
+   `icacls C:\ProgramData\DellFleet\bios.secret` lists only SYSTEM and
+   Administrators.
+5. `schtasks /run /tn DellFleet-Run`, or `-Mode Worker` directly while watching.
+   The task starts with no environment, so the credential it uses is the cache.
+6. `.\Invoke-DcuUpdate.ps1 -Mode Publish` - on a bare host the four fields are
    logged instead of set; the card lands in `C:\Temp\DellUpdateLogs`.
-6. `Get-Content C:\ProgramData\DellFleet\state.json`.
+7. `Get-Content C:\ProgramData\DellFleet\state.json`.
 
 Run `-Mode Worker` twice back to back for T-P17 before trusting the task:
 the second run must apply nothing and move only `lastRunUtc`/`runId`/`logPath`.

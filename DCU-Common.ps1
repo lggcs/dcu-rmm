@@ -6,8 +6,8 @@
 .DESCRIPTION
     One place for: logging, state read/write, the power and pending-reboot
     probes, the evening window, the sleep hold (in-process + persistent), the
-    single-runner mutex, the DCU report parser, the category allow-list and the
-    engine invocation.
+    single-runner mutex, the DCU report parser, the category allow-list, the
+    stored BIOS credential (DPAPI cache) and the engine invocation.
 
     PowerShell 5.1 / ISE. ASCII only. Set-StrictMode 3.0.
 
@@ -23,8 +23,8 @@ Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 
 # --- Identity / versions -------------------------------------------------------
-$script:DcuScriptVersion = '1.0.1'
-$script:DcuPolicyVersion = '2026-12-04.2'
+$script:DcuScriptVersion = '1.1.0'
+$script:DcuPolicyVersion = '2026-12-04.3'
 $script:DcuSchemaVersion = 1
 
 if (-not $PSScriptRoot) { $PSScriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path }
@@ -159,6 +159,7 @@ function Get-DcuConfig {
         BiosMinBattery    = [int](Get-DcuSetting -Name 'dcuBiosMinBattery'   -Default '30')
         DriverMinBattery  = [int](Get-DcuSetting -Name 'dcuDriverMinBattery' -Default '20')
         BiosPassword      = Get-DcuSetting -Name 'dcuBiosPassword'      -Default ''
+        BiosPasswordField = Get-DcuSetting -Name 'dcuBiosPasswordField' -Default 'dellBiosPassword'
         EncryptionKey     = Get-DcuSetting -Name 'dcuEncryptionKey'     -Default ''
         EncryptedPassword = Get-DcuSetting -Name 'dcuEncryptedPassword' -Default ''
         EncryptedPasswordFile = Get-DcuSetting -Name 'dcuEncryptedPasswordFile' -Default ''
@@ -382,6 +383,7 @@ function Get-DcuInventory {
     $pending = Get-DcuPendingReboot
     $dcu     = Get-DcuInfo
     $config  = Get-DcuConfig
+    $credMode = (Get-DcuPasswordMaterial -Config $config).Mode
     $lidAc   = $null
     $lidDc   = $null
     $scheme  = Get-DcuActiveScheme
@@ -403,7 +405,8 @@ function Get-DcuInventory {
         LidActionDc    = $lidDc
         PowerModes     = $powerModes
         HoldActive     = Test-DcuHoldActive
-        CredentialSet  = ((Get-DcuPasswordMaterial -Config $config).Mode -notin @('none', 'incomplete'))
+        CredentialSet  = ($credMode -notin @('none', 'incomplete'))
+        CredentialMode = $credMode
         WindowInside   = (Test-DcuWindow -Start $config['WindowStart'] -End $config['WindowEnd'])
         Scheme         = $scheme
     }
@@ -910,16 +913,185 @@ function Get-DcuHeldSummary {
 # ==============================================================================
 # BIOS credential resolution
 # ==============================================================================
+# The NinjaOne Secure Custom Field is the source of truth. A scheduled task
+# spawns the Worker with no environment from the agent session that saw the
+# field, so the encrypted pair is cached in a file the task can read. DPAPI
+# LocalMachine is not a per-user secret - any local process can decrypt it - so
+# the ACL is the boundary; what DPAPI buys is that a blob copied off the box
+# decrypts to nothing.
+
+function Get-DcuSecretPath {
+    return (Join-Path $script:DcuRoot 'bios.secret')
+}
+
+function Set-DcuSecretAcl {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    # C:\ProgramData grants BUILTIN\Users read through inheritance, and an
+    # inherited ACE cannot be overridden by adding a deny rule - the inheritance
+    # has to be cut. Well-known SIDs, not localized names: this fleet is not
+    # guaranteed to be English.
+    $acl = New-Object System.Security.AccessControl.FileSecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in @('S-1-5-18', 'S-1-5-32-544')) {
+        $identity = New-Object System.Security.Principal.SecurityIdentifier($sid)
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($identity, 'FullControl', 'Allow')
+        $acl.AddAccessRule($rule)
+    }
+    Set-Acl -Path $Path -AclObject $acl
+}
+
+function Save-DcuBiosSecret {
+    param(
+        [Parameter(Mandatory = $true)][string]$EncryptionKey,
+        [Parameter(Mandatory = $true)][string]$EncryptedPassword
+    )
+    Add-Type -AssemblyName System.Security -ErrorAction Stop
+    $path = Get-DcuSecretPath
+    $payload = @{
+        schemaVersion = $script:DcuSchemaVersion
+        key           = $EncryptionKey
+        blob          = $EncryptedPassword
+        updatedUtc    = ConvertTo-DcuUtcString (Get-Date)
+        host          = $env:COMPUTERNAME
+    }
+    $json   = ConvertTo-Json -InputObject $payload -Depth 5
+    $plain  = [System.Text.Encoding]::UTF8.GetBytes($json)
+    $cipher = [System.Security.Cryptography.ProtectedData]::Protect($plain, $null, [System.Security.Cryptography.DataProtectionScope]::LocalMachine)
+
+    # Write and seal a temp file, then swap it in: a Worker started mid-write
+    # must never read a half blob and report a credential it cannot decode.
+    $tmp = "$path.tmp"
+    [System.IO.File]::WriteAllBytes($tmp, $cipher)
+    Set-DcuSecretAcl -Path $tmp
+    if ([System.IO.File]::Exists($path)) {
+        # File.Replace keeps the destination's ACL, so the ACL on $tmp only
+        # matters on the first write; seal the result either way.
+        [System.IO.File]::Replace($tmp, $path, [NullString]::Value)
+    }
+    else {
+        [System.IO.File]::Move($tmp, $path)
+    }
+    Set-DcuSecretAcl -Path $path
+    Write-DcuLog "Stored BIOS credential written to $path (DPAPI LocalMachine; ACL SYSTEM + Administrators, inheritance cut)."
+}
+
+function Get-DcuStoredBiosSecret {
+    $path = Get-DcuSecretPath
+    if (-not [System.IO.File]::Exists($path)) { return $null }
+    try {
+        Add-Type -AssemblyName System.Security -ErrorAction Stop
+        $cipher = [System.IO.File]::ReadAllBytes($path)
+        $plain  = [System.Security.Cryptography.ProtectedData]::Unprotect($cipher, $null, [System.Security.Cryptography.DataProtectionScope]::LocalMachine)
+        $json   = [System.Text.Encoding]::UTF8.GetString($plain)
+        $obj    = ConvertFrom-Json -InputObject $json -ErrorAction Stop
+        $key    = [string](Get-PropertySafe $obj 'key')
+        $blob   = [string](Get-PropertySafe $obj 'blob')
+        if ([string]::IsNullOrWhiteSpace($key) -or [string]::IsNullOrWhiteSpace($blob)) {
+            Write-DcuLog "Stored BIOS credential at $path carries no usable key/blob pair." -Level WARN
+            return $null
+        }
+        return @{ EncryptionKey = $key; EncryptedPassword = $blob; Path = $path }
+    }
+    catch {
+        # Copied from another machine, written under another scope, or truncated:
+        # report no credential, never a partial one. dcu-cli decodes eagerly, so
+        # a bad blob would otherwise surface as exit 2501 mid-run.
+        Write-DcuLog "Stored BIOS credential unreadable ($path): $($_.Exception.Message)" -Level WARN
+        return $null
+    }
+}
+
+function Remove-DcuBiosSecret {
+    $path = Get-DcuSecretPath
+    if (-not [System.IO.File]::Exists($path)) { return $false }
+    try {
+        Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+        Write-DcuLog "Stored BIOS credential removed: $path"
+        return $true
+    }
+    catch {
+        Write-DcuLog "Could not remove stored BIOS credential ($path): $($_.Exception.Message)" -Level ERROR
+        return $false
+    }
+}
+
+function New-DcuEncryptionKey {
+    # dcu-cli's key policy: at least 6 non-whitespace characters including an
+    # upper, a lower and a digit. Force one of each, fill, then shuffle.
+    $upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
+    $lower = 'abcdefghijkmnopqrstuvwxyz'
+    $digit = '23456789'
+    $all   = $upper + $lower + $digit
+    $rng   = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $bytes = New-Object byte[] 32
+        $rng.GetBytes($bytes)
+    }
+    finally { $rng.Dispose() }
+    $chars = New-Object System.Collections.Generic.List[char]
+    $chars.Add($upper[$bytes[0] % $upper.Length])
+    $chars.Add($lower[$bytes[1] % $lower.Length])
+    $chars.Add($digit[$bytes[2] % $digit.Length])
+    for ($i = 3; $i -lt 24; $i++) { $chars.Add($all[$bytes[$i] % $all.Length]) }
+    for ($i = $chars.Count - 1; $i -gt 0; $i--) {
+        $j = [int]($bytes[$i] % ($i + 1))
+        $swap = $chars[$i]; $chars[$i] = $chars[$j]; $chars[$j] = $swap
+    }
+    return (-join $chars)
+}
+
+function New-DcuEncryptedPasswordBlob {
+    param(
+        [Parameter(Mandatory = $true)][string]$CliPath,
+        [Parameter(Mandatory = $true)][string]$EncryptionKey,
+        [Parameter(Mandatory = $true)][string]$PlainPassword
+    )
+    # No -outputPath: every folder tried returns 107 "reserved folder", while
+    # omitting it prints "Encrypted password: <blob>" on stdout at exit 0
+    # (measured 2026-12-04). -securePassword prompts and cannot be answered
+    # unattended, so the plaintext rides this one command line - in the
+    # agent-launched Provision process only, never in the Worker or a flash.
+    if ($PlainPassword.Contains('"')) {
+        Write-DcuLog 'The BIOS password contains a double quote; dcu-cli cannot receive it on an unattended command line. Rotate to a password without " or provision the pair by hand.' -Level ERROR
+        return $null
+    }
+    $arguments = '/generateencryptedpassword -encryptionKey="' + $EncryptionKey + '" -password="' + $PlainPassword + '"'
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $CliPath
+    $psi.Arguments = $arguments
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $stdout = $proc.StandardOutput.ReadToEnd()
+    $stderr = $proc.StandardError.ReadToEnd()
+    $proc.WaitForExit()
+    if ($proc.ExitCode -ne 0) {
+        Write-DcuLog "dcu-cli /generateencryptedpassword exit $($proc.ExitCode): $((("$stderr $stdout").Trim()))" -Level ERROR
+        return $null
+    }
+    if ($stdout -match 'Encrypted password:\s*(\S+)') {
+        return $matches[1].Trim()
+    }
+    Write-DcuLog "dcu-cli /generateencryptedpassword produced no blob: $($stdout.Trim())" -Level ERROR
+    return $null
+}
+
 function Get-DcuPasswordMaterial {
-    # Two channels, and dcu-cli 5.7.2 keeps them on different verbs: plaintext
-    # -biosPassword belongs to /configure (the engine registers it, then runs
-    # /applyUpdates), while the encrypted pair is an /applyUpdates option and
-    # needs no /configure step. Measured 2026-12-04; see the engine header.
+    # Three sources, and dcu-cli 5.7.2 keeps the two wire forms on different
+    # verbs: plaintext -biosPassword belongs to /configure (the engine registers
+    # it, then runs /applyUpdates), while the encrypted pair is an /applyUpdates
+    # option and needs no /configure step. Measured 2026-12-04; see the engine
+    # header.
     #
     # Returns Mode = none | plaintext | encrypted-string | encrypted-file |
-    # incomplete, plus Args, a hashtable ready to splat onto Invoke-DcuEngine.
-    # Plaintext wins when both channels are configured: that is what tenants
-    # already run, and the engine prefers it anyway, so never send both.
+    # encrypted-stored | incomplete, plus Args, a hashtable ready to splat onto
+    # Invoke-DcuEngine. Precedence: environment plaintext, then environment
+    # pair, then the stored pair - a task-spawned Worker has no environment, so
+    # the stored cache is what it normally resolves. Plaintext wins over the
+    # pair because that is what tenants already run and the engine prefers it;
+    # never send both.
     param([hashtable]$Config)
 
     $bios = [string]$Config['BiosPassword']
@@ -933,6 +1105,14 @@ function Get-DcuPasswordMaterial {
         return @{ Mode = 'plaintext'; Args = @{ BiosPassword = $bios.Trim() } }
     }
     if ([string]::IsNullOrWhiteSpace($key) -and [string]::IsNullOrWhiteSpace($blob) -and [string]::IsNullOrWhiteSpace($file)) {
+        # Nothing configured in this process: fall back to the cache that
+        # -Mode Provision wrote. A partial environment configuration is NOT
+        # masked this way - the operator touched the settings, so the error is
+        # reported instead of being silently patched over by a stale blob.
+        $stored = Get-DcuStoredBiosSecret
+        if ($null -ne $stored) {
+            return @{ Mode = 'encrypted-stored'; Args = @{ EncryptionKey = [string]$stored['EncryptionKey']; EncryptedPassword = [string]$stored['EncryptedPassword'] }; Source = [string]$stored['Path'] }
+        }
         return @{ Mode = 'none'; Args = @{} }
     }
     if ([string]::IsNullOrWhiteSpace($key)) {

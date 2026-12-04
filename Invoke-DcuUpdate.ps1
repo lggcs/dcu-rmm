@@ -4,7 +4,7 @@
     Fleet entry point for Dell Command | Update on NinjaOne-managed laptops.
 
 .DESCRIPTION
-    One script, seven modes. The scheduled task does the work; NinjaOne only
+    One script, eight modes. The scheduled task does the work; NinjaOne only
     triggers and publishes (FLEET-DEPLOYMENT-PLAN.md section 8).
 
       Preflight     Read-only inventory as JSON. No state change.
@@ -18,6 +18,9 @@
                     storage) with the reconnect guard armed.
       AppSec        Operator/scheduled lane for Dell security advisories:
                     -updateType application -updateDeviceCategory security.
+      Provision     Agent-launched: read the BIOS password from the Ninja
+                    secure field, generate the encrypted pair and cache it for
+                    the task-spawned Worker. -Clear removes the cache.
 
     Exit codes: 0 current or deferred, 1 failed, 2 DCU missing, 3010 staged.
 
@@ -30,11 +33,14 @@
 
 [CmdletBinding()]
 param(
-    [ValidateSet('Preflight', 'Worker', 'Verify', 'Trigger', 'Publish', 'NetworkApply', 'AppSec')]
+    [ValidateSet('Preflight', 'Worker', 'Verify', 'Trigger', 'Publish', 'NetworkApply', 'AppSec', 'Provision')]
     [string]$Mode = 'Worker',
 
     [ValidateSet('network', 'storage')]
     [string]$Category = 'network',
+
+    # Provision only: remove the stored credential instead of writing it.
+    [switch]$Clear,
 
     [string]$Root = ''
 )
@@ -140,6 +146,7 @@ function Invoke-Preflight {
         powerModes    = $inv['PowerModes']
         holdActive    = $inv['HoldActive']
         credentialSet = $inv['CredentialSet']
+        credentialMode = $inv['CredentialMode']
         windowInside  = $inv['WindowInside']
         window        = "$($config['WindowStart'])-$($config['WindowEnd'])"
         policy        = @{
@@ -965,6 +972,111 @@ function Invoke-AppSec {
 }
 
 # ==============================================================================
+# Provision (agent-launched: cache the encrypted BIOS credential for the task)
+# ==============================================================================
+function Get-DcuFieldPassword {
+    param([string]$FieldName = 'dellBiosPassword')
+    # A Secure Custom Field is the source of truth, and Ninja-Property-Get only
+    # exists inside an agent-launched session - which is where this mode runs.
+    # The plain dcuBiosPassword variable is the fallback, so a tenant that has
+    # not created the field yet (and the bench, which has no agent) can drive
+    # the same path.
+    if (Get-Command 'Ninja-Property-Get' -ErrorAction SilentlyContinue) {
+        try {
+            $value = Ninja-Property-Get -Name $FieldName
+            if ($null -ne $value -and -not [string]::IsNullOrWhiteSpace([string]$value)) {
+                return @{ Mode = 'value'; Value = ([string]$value).Trim(); Source = "field:$FieldName" }
+            }
+        }
+        catch {
+            # A read failure must never be read as "the tenant removed the
+            # password", or a transient agent error would delete a working
+            # credential and block every later firmware run.
+            return @{ Mode = 'unavailable'; Error = "Ninja-Property-Get '$FieldName' failed: $($_.Exception.Message)" }
+        }
+    }
+    $fromEnv = Get-DcuSetting -Name 'dcuBiosPassword' -Default ''
+    if ($fromEnv -ne '') {
+        return @{ Mode = 'value'; Value = $fromEnv; Source = 'env:dcuBiosPassword' }
+    }
+    return @{ Mode = 'empty'; Source = 'none' }
+}
+
+function Invoke-Provision {
+    param([switch]$Clear)
+
+    $config = Get-DcuConfig
+    $state  = Read-DcuState
+
+    if (-not (Enter-DcuMutex)) {
+        Write-DcuLog "Provision: another run holds the mutex; the stored credential stays as it is until the next agent contact." -Level WARN
+        return 0
+    }
+
+    try {
+        if ($Clear) {
+            $removed = Remove-DcuBiosSecret
+            $state['biosPassword'] = 'absent'
+            $state['provenance']['runId'] = $script:DcuRunId
+            Save-DcuState -State $state
+            if (-not $removed) {
+                Write-DcuLog "Provision -Clear: no stored BIOS credential was present." -Level WARN
+            }
+            return 0
+        }
+
+        $source = Get-DcuFieldPassword -FieldName ([string]$config['BiosPasswordField'])
+        if ($source.Mode -eq 'unavailable') {
+            Write-DcuLog "Provision: credential source unavailable: $($source.Error)" -Level ERROR
+            return (Save-DcuOutcome -State $state -Result 'Failed' -Reason 'CredentialSourceUnavailable' -Detail $source.Error -ExitCode 1 -Mode 'Provision')
+        }
+        if ($source.Mode -eq 'empty') {
+            # Nothing configured anywhere: the operator removed the password,
+            # so a cached pair would authorize a flash with it after the fact.
+            $removed = Remove-DcuBiosSecret
+            $state['biosPassword'] = 'absent'
+            $state['provenance']['runId'] = $script:DcuRunId
+            Save-DcuState -State $state
+            Write-DcuLog "Provision: no BIOS password configured; stored credential $(if ($removed) { 'removed' } else { 'already absent' })." -Level SUCCESS
+            return 0
+        }
+
+        $dcu = Get-DcuInfo
+        if (-not $dcu['CliPath']) {
+            return (Save-DcuOutcome -State $state -Result 'Failed' -Reason 'DcuMissing' -Detail 'dcu-cli.exe not found; cannot generate the encrypted pair' -ExitCode 2 -Mode 'Provision')
+        }
+
+        # Reuse the key already on disk so a password rotation changes only the
+        # blob; the pair is regenerated from the current password either way.
+        $key = ''
+        $existing = Get-DcuStoredBiosSecret
+        if ($null -ne $existing) { $key = [string]$existing['EncryptionKey'] }
+        if ([string]::IsNullOrWhiteSpace($key)) { $key = New-DcuEncryptionKey }
+
+        $blob = New-DcuEncryptedPasswordBlob -CliPath ([string]$dcu['CliPath']) -EncryptionKey $key -PlainPassword $source.Value
+        if ([string]::IsNullOrWhiteSpace($blob)) {
+            # The old blob, if any, is still in place and still valid for the
+            # previous password; replacing it with nothing would only lose the
+            # working credential.
+            return (Save-DcuOutcome -State $state -Result 'Failed' -Reason 'CredentialGenerate' -Detail "dcu-cli /generateencryptedpassword from $($source.Source)" -ExitCode 1 -Mode 'Provision')
+        }
+        Save-DcuBiosSecret -EncryptionKey $key -EncryptedPassword $blob
+
+        # Only the credential fact changes: result/reason/exitCode describe the
+        # last update run, and a provision is not one. The next Worker run
+        # re-evaluates any credential failure that is still published.
+        $state['biosPassword'] = 'provisioned'
+        $state['provenance']['runId'] = $script:DcuRunId
+        Save-DcuState -State $state
+        Write-DcuLog "Provision: encrypted BIOS credential refreshed from $($source.Source) (blob length $($blob.Length))." -Level SUCCESS
+        return 0
+    }
+    finally {
+        Exit-DcuMutex
+    }
+}
+
+# ==============================================================================
 # Main
 # ==============================================================================
 Write-DcuLog "=== Invoke-DcuUpdate mode=$Mode runId=$script:DcuRunId ==="
@@ -985,4 +1097,5 @@ switch ($Mode) {
     'Publish'      { exit (Invoke-Publish) }
     'NetworkApply' { exit (Invoke-NetworkApply) }
     'AppSec'       { exit (Invoke-AppSec) }
+    'Provision'    { exit (Invoke-Provision -Clear:$Clear) }
 }
