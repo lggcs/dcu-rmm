@@ -18,7 +18,7 @@ here is linted - each change is parsed and run on the bench before it ships.
 
 | File | Role |
 |---|---|
-| `Invoke-DcuUpdate.ps1` | Entry point. Seven modes. Takes the mutex, decides one class, writes `state.json`. |
+| `Invoke-DcuUpdate.ps1` | Entry point. Eight modes. Takes the mutex, decides one class, writes `state.json`. |
 | `DCU-Common.ps1` | Dot-sourced helpers: logging, state, power, hold, mutex, report parser, allow-list, engine call. |
 | `dell-update.ps1` | Engine (patched copy). The only code that touches BitLocker or calls `dcu-cli`. |
 | `Install-DCU.ps1` | Bootstraps DCU from the local payload (bundle first, no download). |
