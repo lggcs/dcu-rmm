@@ -17,7 +17,7 @@
       AppSec        Operator/scheduled lane for Dell security advisories:
                     -updateType application -updateDeviceCategory security.
 
-    Exit codes: 0 current, 6 deferred, 1 failed, 2 DCU missing, 3010 staged.
+    Exit codes: 0 current or deferred, 1 failed, 2 DCU missing, 3010 staged.
 
     The engine (dell-update.ps1) is the only BitLocker authority and is always
     invoked as a child process with -NoRestart. This wrapper never calls
@@ -206,7 +206,7 @@ function Invoke-Worker {
         $lastRun = ConvertFrom-DcuUtcString ([string]$state['lastRunUtc'])
         if ($null -ne $lastRun -and (Get-Date).ToUniversalTime() -lt $lastRun.ToUniversalTime().AddMinutes(-5)) {
             Write-DcuLog "Clock is earlier than the last recorded run; deferring (ClockSkew)." -Level WARN
-            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'ClockSkew' -ExitCode 6 -Mode 'Worker')
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'ClockSkew' -Mode 'Worker')
         }
 
         $power = $inv['Power']
@@ -247,12 +247,12 @@ function Invoke-Worker {
             $svcBefore = Get-DcuServiceState
         }
         if ($svcBefore -ne 'Running' -and $svcBefore -ne 'Absent') {
-            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'DCMSDown' -Detail $svcBefore -ExitCode 6 -Mode 'Worker')
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'DCMSDown' -Detail $svcBefore -Mode 'Worker')
         }
 
         if (-not (Test-DcuWindow -Start $config['WindowStart'] -End $config['WindowEnd'])) {
             Write-DcuLog "Outside the local window ($($config['WindowStart'])-$($config['WindowEnd']))." -Level INFO
-            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'OutsideWindow' -ExitCode 6 -Mode 'Worker')
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'OutsideWindow' -Mode 'Worker')
         }
 
         # E6: never reuse a report directory.
@@ -270,7 +270,7 @@ function Invoke-Worker {
         $armedFlash = $null
         if ($packages.Count -eq 0) {
             if (Test-DcuScanNetworkFailure -Code $scanExit) {
-                return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'Network' -Detail "scan exit $scanExit" -ExitCode 6 -Mode 'Worker')
+                return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'Network' -Detail "scan exit $scanExit" -Mode 'Worker')
             }
             $armedFlash = Get-DcuArmedFlash
             if ($null -ne $armedFlash) {
@@ -334,11 +334,11 @@ function Invoke-Worker {
         }
         if ($firmware.Count -gt 0) {
             Write-DcuLog "Firmware is owed but not eligible ($biosReason)." -Level WARN
-            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason $biosReason -ExitCode 6 -Mode 'Worker')
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason $biosReason -Mode 'Worker')
         }
         if ($held.Count -gt 0) {
             Write-DcuLog "Every outstanding package is in a held category; deferring (HeldByPolicy)." -Level WARN
-            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'HeldByPolicy' -ExitCode 6 -Mode 'Worker')
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'HeldByPolicy' -Mode 'Worker')
         }
         return (Save-DcuOutcome -State $state -Result 'Current' -ExitCode 0 -Mode 'Worker')
     }
@@ -352,7 +352,7 @@ function Invoke-DcuFirmwareRun {
 
     $allow = @(Get-DcuAllowList -Packages $Packages)
     if ($allow.Count -eq 0) {
-        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'HeldByPolicy' -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'HeldByPolicy' -Class 'firmware' -Mode 'Worker')
     }
 
     # dcu-cli's -updateDeviceCategory vocabulary is (audio,video,network,storage,
@@ -367,7 +367,7 @@ function Invoke-DcuFirmwareRun {
     if ($heldFirmware.Count -gt 0) {
         $names = (@($heldFirmware | ForEach-Object { [string]$_.Name }) -join '; ')
         Write-DcuLog "Held firmware cannot be excluded by dcu-cli; deferring the firmware class: $names" -Level WARN
-        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'HeldByPolicy' -Detail $names -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'HeldByPolicy' -Detail $names -Class 'firmware' -Mode 'Worker')
     }
     $cliCategories = @('audio', 'video', 'network', 'storage', 'input', 'chipset', 'others')
     $passCategory = $true
@@ -388,27 +388,27 @@ function Invoke-DcuFirmwareRun {
     # is proven first, and a host is never left staged-but-unflashed.
     $powerNow = Get-DcuPowerState
     if (-not $powerNow['OnAc']) {
-        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'NoAC' -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'NoAC' -Class 'firmware' -Mode 'Worker')
     }
     $pendingNow = @(Get-DcuPendingReboot)
     if ($pendingNow.Count -gt 0) {
-        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'RebootPending' -Detail ($pendingNow -join ',') -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'RebootPending' -Detail ($pendingNow -join ',') -Class 'firmware' -Mode 'Worker')
     }
     $blBlock = Get-DcuBitLockerFlashBlock -BitLockerState (Get-DcuBitLockerState)
     if ($blBlock -ne '') {
-        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason $blBlock -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason $blBlock -Class 'firmware' -Mode 'Worker')
     }
     $remaining = Get-DcuWindowRemainingMinutes -Start $Config['WindowStart'] -End $Config['WindowEnd']
     if ($remaining -lt 10) {
         Write-DcuLog "Only $remaining min left in the window; a stage now would flash past the close." -Level WARN
-        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'WindowHeadroom' -Detail "$remaining min left" -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'WindowHeadroom' -Detail "$remaining min left" -Class 'firmware' -Mode 'Worker')
     }
 
     # Hold gate: prove the persistent hold BEFORE the flash is staged. A hold
     # that cannot be proven is not a hold, and a staged flash without one can
     # sleep before the reboot and never land.
     if (-not (Save-DcuHold -Minutes 90)) {
-        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'HoldUnprovable' -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'HoldUnprovable' -Class 'firmware' -Mode 'Worker')
     }
     $State['holdArmed'] = $true
 
@@ -420,7 +420,7 @@ function Invoke-DcuFirmwareRun {
             Write-DcuLog "AC vanished between the gate and the engine call; aborting before invoke." -Level ERROR
             $null = Restore-DcuHold
             $State['holdArmed'] = $false
-            return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'NoAC' -Detail 'AC lost after gate' -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+            return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'NoAC' -Detail 'AC lost after gate' -Class 'firmware' -Mode 'Worker')
         }
         if ($null -ne $ArmedFlash) {
             # The capsule is already staged, so re-running the engine would only
@@ -498,14 +498,14 @@ function Invoke-DcuFirmwareRun {
     $powerAfter = Get-DcuPowerState
     if (-not $powerAfter['OnAc']) {
         Write-DcuLog "Firmware failed and AC is now absent; recording Deferred(NoAC) with an anomaly flag." -Level WARN
-        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'NoAC' -Detail "engine exit $code, AC lost" -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'NoAC' -Detail "engine exit $code, AC lost" -Class 'firmware' -Mode 'Worker')
     }
 
     if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('exit 7')) -ne '') {
         if ([string]::IsNullOrWhiteSpace([string]$Config['BiosPassword'])) {
             $State['biosPassword'] = 'absent'
             Write-DcuLog "BIOS refused the run: password required but no credential provisioned." -Level WARN
-            return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'NeedsBiosPassword' -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+            return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'NeedsBiosPassword' -Class 'firmware' -Mode 'Worker')
         }
         $State['biosPassword'] = 'rejected'
         Write-DcuLog "BIOS rejected the provisioned credential." -Level ERROR
@@ -513,11 +513,11 @@ function Invoke-DcuFirmwareRun {
     }
 
     if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('Unhandled exit code 5')) -ne '') {
-        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'RebootPending' -Detail 'dcu-cli exit 5' -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'RebootPending' -Detail 'dcu-cli exit 5' -Class 'firmware' -Mode 'Worker')
     }
 
     if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('Dell Client Management Service issue')) -ne '') {
-        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'DCMSDown' -Detail "engine exit $code" -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'DCMSDown' -Detail "engine exit $code" -Class 'firmware' -Mode 'Worker')
     }
 
     return (Save-DcuOutcome -State $State -Result 'Failed' -Reason 'EngineError' -Detail "engine exit $code" -ExitCode 1 -Class 'firmware' -Mode 'Worker')
@@ -528,12 +528,12 @@ function Invoke-DcuDriverRun {
 
     $floor = [int]$Config['DriverMinBattery']
     if ($HasBattery -and $null -ne $BatteryPercent -and [int]$BatteryPercent -lt $floor) {
-        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'LowBattery' -Detail "battery $BatteryPercent% < $floor%" -ExitCode 6 -Class 'driver' -Mode 'Worker')
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'LowBattery' -Detail "battery $BatteryPercent% < $floor%" -Class 'driver' -Mode 'Worker')
     }
 
     $allow = @(Get-DcuAllowList -Packages $Packages)
     if ($allow.Count -eq 0) {
-        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'HeldByPolicy' -ExitCode 6 -Class 'driver' -Mode 'Worker')
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'HeldByPolicy' -Class 'driver' -Mode 'Worker')
     }
 
     Enter-DcuProcessHold
@@ -557,10 +557,10 @@ function Invoke-DcuDriverRun {
     }
 
     if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('exit 6')) -ne '') {
-        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'Busy' -Detail 'dcu-cli exit 6' -ExitCode 6 -Class 'driver' -Mode 'Worker')
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'Busy' -Detail 'dcu-cli exit 6' -Class 'driver' -Mode 'Worker')
     }
     if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('Dell Client Management Service issue')) -ne '') {
-        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'DCMSDown' -Detail "engine exit $code" -ExitCode 6 -Class 'driver' -Mode 'Worker')
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'DCMSDown' -Detail "engine exit $code" -Class 'driver' -Mode 'Worker')
     }
     return (Save-DcuOutcome -State $State -Result 'Failed' -Reason 'EngineError' -Detail "engine exit $code" -ExitCode 1 -Class 'driver' -Mode 'Worker')
 }
@@ -617,7 +617,7 @@ function Invoke-Verify {
             $null = Restore-DcuHold
             $state['holdArmed'] = $false
             Write-DcuLog "Verify: attempt 1 did not land; protection re-sealed, second stage deferred to the next in-window run." -Level WARN
-            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'FlashNotLanded' -Detail 'attempt 1 did not change SMBIOS; second stage pending' -ExitCode 6 -Mode 'Verify')
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'FlashNotLanded' -Detail 'attempt 1 did not change SMBIOS; second stage pending' -Mode 'Verify')
         }
 
         # Chain exhausted. Resume protection, never retry the flash.
@@ -748,16 +748,16 @@ function Invoke-NetworkApply {
     $state  = Read-DcuState
 
     if (-not (Enter-DcuMutex)) {
-        return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'Busy' -ExitCode 6 -Mode 'NetworkApply')
+        return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'Busy' -Mode 'NetworkApply')
     }
 
     try {
         $inv = Get-DcuInventory
         if (-not [bool]$inv['Power']['OnAc']) {
-            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'NoAC' -ExitCode 6 -Mode 'NetworkApply')
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'NoAC' -Mode 'NetworkApply')
         }
         if (-not (Test-DcuWindow -Start $config['WindowStart'] -End $config['WindowEnd'])) {
-            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'OutsideWindow' -ExitCode 6 -Mode 'NetworkApply')
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'OutsideWindow' -Mode 'NetworkApply')
         }
 
         $dcu = $inv['Dcu']
@@ -821,14 +821,14 @@ function Invoke-AppSec {
     $config = Get-DcuConfig
 
     if (-not (Enter-DcuMutex)) {
-        return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'Busy' -ExitCode 6 -Mode 'AppSec')
+        return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'Busy' -Mode 'AppSec')
     }
 
     try {
         $inv = Get-DcuInventory
         if (-not (Test-DcuWindow -Start $config['WindowStart'] -End $config['WindowEnd'])) {
             Write-DcuLog "Outside the local window ($($config['WindowStart'])-$($config['WindowEnd']))." -Level INFO
-            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'OutsideWindow' -ExitCode 6 -Mode 'AppSec')
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'OutsideWindow' -Mode 'AppSec')
         }
 
         $dcu = $inv['Dcu']
@@ -845,7 +845,7 @@ function Invoke-AppSec {
         $packages = @(Get-DcuPackageReport -ReportDir $reportDir)
         if ($packages.Count -eq 0) {
             if (Test-DcuScanNetworkFailure -Code $scanExit) {
-                return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'Network' -Detail "scan exit $scanExit" -ExitCode 6 -Mode 'AppSec')
+                return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'Network' -Detail "scan exit $scanExit" -Mode 'AppSec')
             }
             return (Save-DcuOutcome -State $state -Result 'Current' -Detail 'scan produced no packages' -ExitCode 0 -Class 'application' -Mode 'AppSec')
         }
@@ -882,10 +882,10 @@ function Invoke-AppSec {
         }
 
         if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('exit 6')) -ne '') {
-            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'Busy' -Detail 'dcu-cli exit 6' -ExitCode 6 -Class 'application' -Mode 'AppSec')
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'Busy' -Detail 'dcu-cli exit 6' -Class 'application' -Mode 'AppSec')
         }
         if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('Dell Client Management Service issue')) -ne '') {
-            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'DCMSDown' -Detail "engine exit $code" -ExitCode 6 -Class 'application' -Mode 'AppSec')
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'DCMSDown' -Detail "engine exit $code" -Class 'application' -Mode 'AppSec')
         }
         return (Save-DcuOutcome -State $state -Result 'Failed' -Reason 'EngineError' -Detail "engine exit $code" -ExitCode 1 -Class 'application' -Mode 'AppSec')
     }

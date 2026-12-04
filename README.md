@@ -68,15 +68,21 @@ Ninja-side.
 
 | Code | Meaning | Ninja action |
 |---|---|---|
-| 0 | Current, or work finished without a reboot | none |
-| 1 | Failed. `state.reason` says why | ticket, unless `Deferred` is also set |
+| 0 | Current, or Deferred (the design working: outside the window, on battery, nothing eligible) | none |
+| 1 | Failed. `state.reason` says why | ticket |
 | 2 | DCU missing and bootstrap failed | ticket |
-| 6 | Deferred. Not an error; retried by the next trigger | none |
 | 3010 | Staged, reboot required | reboot policy |
 
-`3010` is reported by the wrapper, not by dcu-cli: the engine maps dcu-cli exit 1
-under `-NoRestart`. The firmware run that stages the capsule then restarts the
-host itself, inside the window; a restart refused twice records
+A deferral exits 0 deliberately. Task Scheduler records any non-zero exit as a
+failed task, so reporting `Deferred` as 6 made every healthy laptop look broken
+every afternoon; the alert would be muted within a week and the one real failure
+would go unnoticed with it. `state.json` keeps `result` and `reason` as the
+taxonomy - that is where a deferral is read, not from `LastTaskResult`.
+
+`3010` stays non-zero because a staged capsule is rare and does want an
+operator's eye. It is reported by the wrapper, not by dcu-cli: the engine maps
+dcu-cli exit 1 under `-NoRestart`. The firmware run that stages the capsule then
+restarts the host itself, inside the window; a restart refused twice records
 `Failed(RebootFailed)` rather than leaving the capsule to an arbitrary boot.
 
 ## Configuration

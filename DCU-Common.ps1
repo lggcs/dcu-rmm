@@ -776,6 +776,13 @@ function Save-DcuOutcome {
     $State['result']    = $Result
     $State['reason']    = $Reason
     $State['detail']    = $Detail
+    # A deferral is the design working - outside the window, on battery, nothing
+    # eligible - not a task failure. Task Scheduler records any non-zero exit as
+    # a failed task, so an RMM alert keyed on LastTaskResult would fire on every
+    # healthy laptop every afternoon until someone muted it and stopped reading.
+    # state.json keeps result/reason as the taxonomy; the process exits 0.
+    # 3010 stays: a staged capsule is rare and genuinely wants an operator's eye.
+    if ($Result -eq 'Deferred') { $ExitCode = 0 }
     $State['exitCode']  = $ExitCode
     $State['class']     = $Class
     $State['logPath']   = $script:DcuLogPath
