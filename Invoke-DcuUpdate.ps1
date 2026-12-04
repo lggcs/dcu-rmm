@@ -168,10 +168,14 @@ function Invoke-Worker {
 
     if (-not (Enter-DcuMutex)) {
         Write-DcuLog "Another run holds the mutex; deferring (Busy)." -Level WARN
-        return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'Busy' -ExitCode 6 -Mode 'Worker')
+        return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'Busy' -Mode 'Worker')
     }
 
     try {
+        # Under the mutex, before any work: no other run can be writing logs, and
+        # a laptop woken only by this trigger still gets its old artifacts pruned.
+        Remove-DcuStaleLogFiles -Days $config['LogRetentionDays']
+
         # E3: a staged host never re-scans or re-stages. Refresh the hold and
         # keep reporting reboot-required.
         if ($state['result'] -eq 'Staged') {

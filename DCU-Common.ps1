@@ -88,6 +88,40 @@ function Write-DcuLog {
     }
 }
 
+function Remove-DcuStaleLogFiles {
+    param([int]$Days = 14)
+    # A run every four hours plus a scan report per run adds up over a year on a
+    # laptop nobody visits. Prune on the Worker path (once per run, under the
+    # mutex), never inside Ninja's Publish/Trigger calls.
+    if ($Days -le 0) { return }
+    $cutoff = (Get-Date).AddDays(-$Days)
+    $keep = @($script:DcuLogPath)
+    $state = Read-DcuJsonFile -Path $script:DcuStatePath
+    if ($null -ne $state -and $state.ContainsKey('logPath')) {
+        # The log an alert is pointing at outlives the retention window: an
+        # operator following state.json must not find the file already gone.
+        $stateLog = [string]$state['logPath']
+        if (-not [string]::IsNullOrWhiteSpace($stateLog)) { $keep += $stateLog }
+    }
+    $removed = 0
+    foreach ($pattern in @('dcu-rmm-*.log', 'engine-*.log', 'DCU-CLI-*.log', 'preflight-*.json')) {
+        foreach ($file in @(Get-ChildItem -LiteralPath $script:DcuLogRoot -Filter $pattern -File -ErrorAction SilentlyContinue)) {
+            if ($file.LastWriteTime -ge $cutoff) { continue }
+            if ($keep -contains $file.FullName) { continue }
+            Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+            $removed++
+        }
+    }
+    foreach ($dir in @(Get-ChildItem -LiteralPath $script:DcuLogRoot -Filter 'scan-*' -Directory -ErrorAction SilentlyContinue)) {
+        if ($dir.LastWriteTime -ge $cutoff) { continue }
+        Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        $removed++
+    }
+    if ($removed -gt 0) {
+        Write-DcuLog "Pruned $removed log artifact(s) older than $Days day(s) from $($script:DcuLogRoot)."
+    }
+}
+
 function Get-PropertySafe {
     param(
         [Parameter(Mandatory = $true, Position = 0)]$Object,
@@ -132,6 +166,7 @@ function Get-DcuConfig {
         ProbeHost         = Get-DcuSetting -Name 'dcuProbeHost'         -Default ''
         ProbePort         = [int](Get-DcuSetting -Name 'dcuProbePort'   -Default '443')
         InstallNoDownload = ((Get-DcuSetting -Name 'dcuInstallNoDownload' -Default 'yes') -in @('yes', 'true', '1'))
+        LogRetentionDays  = [int](Get-DcuSetting -Name 'dcuLogRetentionDays' -Default '14')
     }
 }
 
