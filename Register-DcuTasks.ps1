@@ -88,12 +88,18 @@ foreach ($name in @('dcuWindowStart', 'dcuWindowEnd')) {
 }
 
 # --- Settings shared by both tasks --------------------------------------------
+# A wedged dcu-cli must not silence the agent. With IgnoreNew, a run that never
+# ends refuses every later trigger ("already running") and nothing reports it.
+# Two hours is far above a normal run (minutes) and still bounded; two restarts
+# recover a transient crash without waiting for the next 4-hourly fire.
 $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
     -StartWhenAvailable `
     -MultipleInstances IgnoreNew `
-    -ExecutionTimeLimit ([TimeSpan]::Zero)
+    -ExecutionTimeLimit (New-TimeSpan -Hours 2) `
+    -RestartCount 2 `
+    -RestartInterval (New-TimeSpan -Minutes 15)
 
 $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
 
@@ -158,5 +164,5 @@ catch {
     Write-Host "Could not enable TaskScheduler/Operational: $($_.Exception.Message)"
 }
 
-Write-Host 'Done. Both tasks run as SYSTEM with battery gates disabled and no execution time limit.'
+Write-Host 'Done. Both tasks run as SYSTEM, battery gates off, 2 h execution limit, 2 restarts at 15 min.'
 exit 0
