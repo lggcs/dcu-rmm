@@ -868,6 +868,37 @@ function Invoke-DcuEngine {
     return $code
 }
 
+function Get-DcuArmedFlash {
+    # A host that owes a reboot for a staged capsule refuses to scan: dcu-cli
+    # exits 5 and writes no report, so an empty scan must not be read as
+    # "current" here. Dell's package log is boot-scoped proof — the DUP writes
+    # "Exit Code = 2 (Reboot Required)" when it stages, and the next boot
+    # retires that evidence by changing the SMBIOS version.
+    $dir = Join-Path $env:ProgramData 'Dell\UpdateService\UpdatePackage\log'
+    if (-not (Test-Path -Path $dir -PathType Container)) { return $null }
+    $boot = $null
+    try {
+        $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+        $boot = Get-PropertySafe $os 'LastBootUpTime'
+    }
+    catch { return $null }
+    if ($null -eq $boot) { return $null }
+    $newest = Get-ChildItem -Path $dir -Filter '*.txt' -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.LastWriteTime -gt $boot } |
+        Sort-Object LastWriteTime | Select-Object -Last 1
+    if ($null -eq $newest) { return $null }
+    try { $text = Get-Content -Path $newest.FullName -Raw -ErrorAction SilentlyContinue } catch { return $null }
+    if ($null -eq $text) { return $null }
+    if ($text -notmatch 'Exit Code = 2 \(Reboot Required\)') { return $null }
+    $target = ''
+    if ($text -match 'System BIOS.*New Version:BCD:([0-9][0-9.]*)') { $target = $matches[1] }
+    $installed = Get-DcuSmbiosVersion
+    if ($target -ne '' -and $target -eq $installed) { return $null }
+    $name = [System.IO.Path]::GetFileNameWithoutExtension($newest.Name)
+    if ($text -match 'System Product Name = ([^,\r\n]+)') { $name = 'Dell ' + $matches[1].Trim() + ' System BIOS' }
+    return @{ Armed = $true; Name = $name; Target = $target; LogPath = $newest.FullName }
+}
+
 function Find-DcuEngineMarker {
     param(
         [Parameter(Mandatory = $true)][string]$LogPath,

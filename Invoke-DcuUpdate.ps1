@@ -100,9 +100,14 @@ function Invoke-DcuScan {
         [Parameter(Mandatory = $true)][string]$ReportDir,
         [Parameter(Mandatory = $true)][string]$LogPath
     )
-    & $CliPath /scan "-report=$ReportDir" "-outputlog=$LogPath" 2>$null | Out-Null
+    # Keep dcu-cli's own words. An exit code alone cannot say why a scan
+    # refused, and a refusal is exactly the case that matters here.
+    $out = @(& $CliPath /scan "-report=$ReportDir" "-outputlog=$LogPath" 2>&1)
     $code = $LASTEXITCODE
+    $text = (@($out | ForEach-Object { [string]$_ }) -join ' ').Trim()
+    if ($text.Length -gt 400) { $text = $text.Substring(0, 400) + '...' }
     Write-DcuLog "dcu-cli /scan exit $code (report dir $ReportDir)."
+    if ($text -ne '') { Write-DcuLog "dcu-cli /scan output: $text" -Level WARN }
     return $code
 }
 
@@ -258,12 +263,30 @@ function Invoke-Worker {
         if (Test-Path -Path $catalogXml -PathType Leaf) {
             $state['catalogDate'] = (Get-Item -Path $catalogXml).LastWriteTimeUtc.ToString('yyyy-MM-dd')
         }
+        $armedFlash = $null
         if ($packages.Count -eq 0) {
             if (Test-DcuScanNetworkFailure -Code $scanExit) {
                 return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'Network' -Detail "scan exit $scanExit" -ExitCode 6 -Mode 'Worker')
             }
-            Write-DcuLog "Scan produced no packages and no network signature (exit $scanExit); treating as current." -Level WARN
-            return (Save-DcuOutcome -State $state -Result 'Current' -ExitCode 0 -Mode 'Worker')
+            $armedFlash = Get-DcuArmedFlash
+            if ($null -ne $armedFlash) {
+                # DCU refuses to scan while it owes a reboot for an armed capsule
+                # (exit 5, no report). Reading that as "current" would call a
+                # host healthy while a flash waits for any boot, so the armed
+                # capsule is fed back in as the staged firmware package.
+                Write-DcuLog "Scan refused (exit $scanExit) because a capsule is armed: $($armedFlash.Name) $($armedFlash.Target) ($($armedFlash.LogPath))." -Level WARN
+                $packages = @([pscustomobject]@{
+                        Name     = [string]$armedFlash.Name
+                        Version  = [string]$armedFlash.Target
+                        Class    = 'bios'
+                        Category = 'bios'
+                        Severity = 'critical'
+                    })
+            }
+            else {
+                Write-DcuLog "Scan produced no packages and no network signature (exit $scanExit); treating as current." -Level WARN
+                return (Save-DcuOutcome -State $state -Result 'Current' -ExitCode 0 -Mode 'Worker')
+            }
         }
 
         $plan = Get-DcuPlan -Packages $packages
@@ -300,7 +323,7 @@ function Invoke-Worker {
         if ($driverSeverity.Count -eq 0) { $driverSeverity = @('critical', 'security') }
 
         if ($firmware.Count -gt 0 -and $biosReady) {
-            return (Invoke-DcuFirmwareRun -State $state -Packages $firmware -Severity $severity -Config $config -Held $held)
+            return (Invoke-DcuFirmwareRun -State $state -Packages $firmware -Severity $severity -Config $config -Held $held -ArmedFlash $armedFlash)
         }
         if ($drivers.Count -gt 0) {
             return (Invoke-DcuDriverRun -State $state -Packages $drivers -Severity $driverSeverity -Config $config -BatteryPercent $batteryPct -HasBattery $hasBattery)
@@ -321,7 +344,7 @@ function Invoke-Worker {
 }
 
 function Invoke-DcuFirmwareRun {
-    param($State, [object[]]$Packages, [string[]]$Severity, $Config, [object[]]$Held = @())
+    param($State, [object[]]$Packages, [string[]]$Severity, $Config, [object[]]$Held = @(), $ArmedFlash = $null)
 
     $allow = @(Get-DcuAllowList -Packages $Packages)
     if ($allow.Count -eq 0) {
@@ -395,7 +418,14 @@ function Invoke-DcuFirmwareRun {
             $State['holdArmed'] = $false
             return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'NoAC' -Detail 'AC lost after gate' -ExitCode 6 -Class 'firmware' -Mode 'Worker')
         }
-        if ($passCategory) {
+        if ($null -ne $ArmedFlash) {
+            # The capsule is already staged, so re-running the engine would only
+            # download and stage it a second time. Every gate above has passed;
+            # go straight to the restart that makes it flash now.
+            Write-DcuLog "Capsule already armed by DCU ($($ArmedFlash.Name) $($ArmedFlash.Target)); not re-invoking the engine." -Level WARN
+            $code = 3010
+        }
+        elseif ($passCategory) {
             $code = Invoke-DcuEngine -UpdateType @('bios', 'firmware') -UpdateSeverity $Severity -DeviceCategory $allow -BiosPassword $Config['BiosPassword'] -LogPath $engineLog
         }
         else {
