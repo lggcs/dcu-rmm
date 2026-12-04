@@ -183,12 +183,14 @@ function Invoke-Worker {
 
         $inv = Get-DcuInventory
 
-        # E2: never start a scan or an apply on a host that already owes a reboot.
+        # E2: a foreign pending reboot blocks only the firmware stage. The scan is
+        # read-only and driver packages are safe to stage for any later boot;
+        # deferring everything meant a host that never restarts got no Dell
+        # updates at all, silently, every four hours.
         $pending = @($inv['PendingReboot'])
+        $state['pendingReboot'] = $pending
         if ($pending.Count -gt 0) {
-            Write-DcuLog "Host owes a reboot ($($pending -join ', ')); deferring before the scan." -Level WARN
-            $state['pendingReboot'] = $pending
-            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'RebootPending' -Detail ($pending -join ',') -ExitCode 6 -Mode 'Worker')
+            Write-DcuLog "Host owes a reboot ($($pending -join ', ')); scans and drivers proceed, firmware will defer." -Level WARN
         }
 
         # E9: a clock that moved backwards makes the window meaningless.
@@ -280,6 +282,11 @@ function Invoke-Worker {
             if (-not $onAc) {
                 $biosReady = $false
                 $biosReason = 'NoAC'
+            }
+            elseif ($pending.Count -gt 0) {
+                # The restart we would issue must not race a pending WU reboot.
+                $biosReady = $false
+                $biosReason = 'RebootPending'
             }
             elseif ($hasBattery -and $null -ne $batteryPct -and [int]$batteryPct -lt [int]$config['BiosMinBattery']) {
                 $biosReady = $false
