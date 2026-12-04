@@ -10,7 +10,9 @@
       Preflight     Read-only inventory as JSON. No state change.
       Worker        One update run: scan, choose one class, apply, record.
       Verify        Post-boot check of a staged firmware flash.
-      Trigger       schtasks /run /tn DellFleet-Run, nothing else.
+      Trigger       schtasks /run /tn DellFleet-Run, then waits for the run to
+                    actually appear (a refusal caused by IgnoreNew is a
+                    success: an instance is already doing the work).
       Publish       state.json -> four Ninja custom fields.
       NetworkApply  Operator-invoked apply of one held category (network or
                     storage) with the reconnect guard armed.
@@ -637,14 +639,56 @@ function Invoke-Verify {
 # Trigger (Ninja-side: do nothing but hand the work to the task)
 # ==============================================================================
 function Invoke-Trigger {
-    & schtasks /run /tn 'DellFleet-Run' 2>$null | Out-Null
-    $code = $LASTEXITCODE
-    if ($code -ne 0) {
-        Write-DcuLog "schtasks /run DellFleet-Run failed with exit $code; is Register-DcuTasks.ps1 run?" -Level ERROR
+    $taskName = 'DellFleet-Run'
+    try { $before = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction Stop }
+    catch {
+        Write-DcuLog "Task $taskName is not registered; run Register-DcuTasks.ps1. ($($_.Exception.Message))" -Level ERROR
         return 1
     }
-    Write-DcuLog "DellFleet-Run triggered."
-    return 0
+    $beforeRun = $before.LastRunTime
+    $beforeTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    if ($null -ne $beforeTask -and ([string]$beforeTask.State) -in @('Running', 'Queued')) {
+        $state = Read-DcuJsonFile -Path $script:DcuStatePath
+        $runId = ''
+        if ($null -ne $state -and $state.ContainsKey('runId')) { $runId = [string]$state['runId'] }
+        Write-DcuLog "DellFleet-Run is already running (runId $runId); nothing to trigger."
+        return 0
+    }
+
+    & schtasks /run /tn $taskName 2>$null | Out-Null
+    $code = $LASTEXITCODE
+
+    # IgnoreNew refuses a second instance while one runs. That is the designed
+    # answer, not a trigger failure: the running instance is doing this work.
+    if ($code -ne 0) {
+        $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        if ($null -ne $task -and ([string]$task.State) -in @('Running', 'Queued')) {
+            Write-DcuLog "DellFleet-Run is already running; the trigger was refused ($code) and the running instance keeps the work."
+            return 0
+        }
+        Write-DcuLog "schtasks /run $taskName failed with exit $code." -Level ERROR
+        return 1
+    }
+
+    # schtasks returns as soon as the scheduler accepts the request. Wait until the
+    # run actually appears, so the RMM reports "started" instead of "probably".
+    $deadline = (Get-Date).AddSeconds(20)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds 1
+        $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        $info = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
+        $running = ($null -ne $task -and ([string]$task.State) -in @('Running', 'Queued'))
+        $advanced = ($null -ne $info -and $info.LastRunTime -ne $beforeRun)
+        if ($running -or $advanced) {
+            $state = Read-DcuJsonFile -Path $script:DcuStatePath
+            $runId = ''
+            if ($null -ne $state -and $state.ContainsKey('runId')) { $runId = [string]$state['runId'] }
+            Write-DcuLog "DellFleet-Run started (runId $runId)."
+            return 0
+        }
+    }
+    Write-DcuLog "DellFleet-Run accepted the trigger but no run started within 20 s." -Level ERROR
+    return 1
 }
 
 # ==============================================================================
