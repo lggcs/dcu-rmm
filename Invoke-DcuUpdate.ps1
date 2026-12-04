@@ -1,0 +1,694 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Fleet entry point for Dell Command | Update on NinjaOne-managed laptops.
+
+.DESCRIPTION
+    One script, six modes. The scheduled task does the work; NinjaOne only
+    triggers and publishes (FLEET-DEPLOYMENT-PLAN.md section 8).
+
+      Preflight     Read-only inventory as JSON. No state change.
+      Worker        One update run: scan, choose one class, apply, record.
+      Verify        Post-boot check of a staged firmware flash.
+      Trigger       schtasks /run /tn DellFleet-Run, nothing else.
+      Publish       state.json -> four Ninja custom fields.
+      NetworkApply  Operator-invoked apply of one held category (network or
+                    storage) with the reconnect guard armed.
+
+    Exit codes: 0 current, 6 deferred, 1 failed, 2 DCU missing, 3010 staged.
+
+    The engine (dell-update.ps1) is the only BitLocker authority and is always
+    invoked as a child process with -NoRestart. This wrapper never calls
+    Suspend-BitLocker, Resume-BitLocker or -forcerecovery.
+
+    PowerShell 5.1 / ISE. ASCII only. Set-StrictMode 3.0.
+#>
+
+[CmdletBinding()]
+param(
+    [ValidateSet('Preflight', 'Worker', 'Verify', 'Trigger', 'Publish', 'NetworkApply')]
+    [string]$Mode = 'Worker',
+
+    [ValidateSet('network', 'storage')]
+    [string]$Category = 'network',
+
+    [string]$Root = ''
+)
+
+$ErrorActionPreference = 'Stop'
+
+if (-not $PSScriptRoot) { $PSScriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path }
+if ([string]::IsNullOrWhiteSpace($Root)) { $Root = $PSScriptRoot }
+
+$commonPath = Join-Path $Root 'DCU-Common.ps1'
+if (-not (Test-Path -Path $commonPath -PathType Leaf)) {
+    Write-Host "DCU-Common.ps1 not found next to Invoke-DcuUpdate.ps1 ($commonPath)"
+    exit 1
+}
+. $commonPath
+
+Set-StrictMode -Version 3.0
+
+$script:PsExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+if (-not (Test-Path -Path $script:PsExe -PathType Leaf)) { $script:PsExe = 'powershell.exe' }
+
+# Ninja custom fields (locked 2026-12-02)
+$script:FieldResult  = 'DCULastRunResult'
+$script:FieldReboot  = 'DCURebootRequired'
+$script:FieldVersion = 'DCUInstalledVersion'
+$script:FieldCard    = 'DCUStatusCard'
+
+# ==============================================================================
+# Report helpers
+# ==============================================================================
+function Get-DcuInstalledText {
+    $dcu = Get-DcuInfo
+    if (-not $dcu['CliPath']) { return 'not installed' }
+    $version = [string]$dcu['Version']
+    if ([string]::IsNullOrWhiteSpace($version)) { return 'installed (version unknown)' }
+    return "$version ($($dcu['AppCode']))"
+}
+
+function Get-DcuRebootAgeText {
+    param($State)
+    if ($State['result'] -ne 'Staged') { return 'no' }
+    $first = ConvertFrom-DcuUtcString ([string]$State['staged']['firstSeenUtc'])
+    if ($null -eq $first) { return 'yes' }
+    $age = (Get-Date).ToUniversalTime() - $first.ToUniversalTime()
+    return "yes ($([int]$age.TotalHours) h)"
+}
+
+function Get-DcuDeferralText {
+    param($State)
+    if ($State['result'] -eq 'Deferred' -and $State['reason']) {
+        return "deferred: $($State['reason'])"
+    }
+    if ($State['result'] -eq 'Failed') {
+        $detail = [string]$State['detail']
+        if ($detail -ne '') { return "FAILED: $($State['reason']) - $detail" }
+        return "FAILED: $($State['reason'])"
+    }
+    if ($State['result'] -eq 'Staged') { return 'staged, reboot required' }
+    return 'current'
+}
+
+function Invoke-DcuScan {
+    param(
+        [Parameter(Mandatory = $true)][string]$CliPath,
+        [Parameter(Mandatory = $true)][string]$ReportDir,
+        [Parameter(Mandatory = $true)][string]$LogPath
+    )
+    & $CliPath /scan "-report=$ReportDir" "-outputlog=$LogPath" 2>$null | Out-Null
+    $code = $LASTEXITCODE
+    Write-DcuLog "dcu-cli /scan exit $code (report dir $ReportDir)."
+    return $code
+}
+
+function Test-DcuScanNetworkFailure {
+    param([int]$Code)
+    return (@(500, 502, 503, 1002, 301, 302) -contains $Code)
+}
+
+# ==============================================================================
+# Preflight
+# ==============================================================================
+function Invoke-Preflight {
+    $config = Get-DcuConfig
+    $inv = Get-DcuInventory
+    $report = @{
+        collectedUtc  = ConvertTo-DcuUtcString (Get-Date)
+        host          = $env:COMPUTERNAME
+        runId         = $script:DcuRunId
+        power         = $inv['Power']
+        pendingReboot = $inv['PendingReboot']
+        dcu           = $inv['Dcu']
+        dcmsStatus    = $inv['DcmsStatus']
+        smbiosVersion = $inv['SmbiosVersion']
+        bitLocker     = $inv['BitLocker']
+        networkKind   = $inv['NetworkKind']
+        lidActionAc   = $inv['LidActionAc']
+        lidActionDc   = $inv['LidActionDc']
+        powerModes    = $inv['PowerModes']
+        holdActive    = $inv['HoldActive']
+        credentialSet = $inv['CredentialSet']
+        windowInside  = $inv['WindowInside']
+        window        = "$($config['WindowStart'])-$($config['WindowEnd'])"
+        policy        = @{
+            biosMinBattery   = $config['BiosMinBattery']
+            driverMinBattery = $config['DriverMinBattery']
+            denyByClass      = $script:DcuDenyByClass
+        }
+        version       = @{
+            script = $script:DcuScriptVersion
+            policy = $script:DcuPolicyVersion
+            schema = $script:DcuSchemaVersion
+        }
+    }
+    $json = ConvertTo-Json -InputObject $report -Depth 8
+    $path = Join-Path $script:DcuLogRoot "preflight-$($script:DcuRunStamp).json"
+    Set-Content -Path $path -Value $json -Encoding ASCII
+    Write-DcuLog "Preflight written to $path"
+    Write-Output $json
+    return 0
+}
+
+# ==============================================================================
+# Worker
+# ==============================================================================
+function Invoke-Worker {
+    $config = Get-DcuConfig
+    $state  = Read-DcuState
+
+    if (-not (Enter-DcuMutex)) {
+        Write-DcuLog "Another run holds the mutex; deferring (Busy)." -Level WARN
+        return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'Busy' -ExitCode 6 -Mode 'Worker')
+    }
+
+    try {
+        # E3: a staged host never re-scans or re-stages. Refresh the hold and
+        # keep reporting reboot-required.
+        if ($state['result'] -eq 'Staged') {
+            Write-DcuLog "Host is Staged; refreshing the sleep hold and waiting for the RMM reboot."
+            $null = Set-DcuHoldExpiry -Minutes 90
+            $state['holdArmed'] = $true
+            $state['exitCode']  = 3010
+            $state['lastRunUtc'] = ConvertTo-DcuUtcString (Get-Date)
+            $state['runId'] = $script:DcuRunId
+            $state['logPath'] = $script:DcuLogPath
+            Save-DcuState -State $state
+            return 3010
+        }
+
+        $inv = Get-DcuInventory
+
+        # E2: never start a scan or an apply on a host that already owes a reboot.
+        $pending = @($inv['PendingReboot'])
+        if ($pending.Count -gt 0) {
+            Write-DcuLog "Host owes a reboot ($($pending -join ', ')); deferring before the scan." -Level WARN
+            $state['pendingReboot'] = $pending
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'RebootPending' -Detail ($pending -join ',') -ExitCode 6 -Mode 'Worker')
+        }
+
+        # E9: a clock that moved backwards makes the window meaningless.
+        $lastRun = ConvertFrom-DcuUtcString ([string]$state['lastRunUtc'])
+        if ($null -ne $lastRun -and (Get-Date).ToUniversalTime() -lt $lastRun.ToUniversalTime().AddMinutes(-5)) {
+            Write-DcuLog "Clock is earlier than the last recorded run; deferring (ClockSkew)." -Level WARN
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'ClockSkew' -ExitCode 6 -Mode 'Worker')
+        }
+
+        $power = $inv['Power']
+        $state['power'] = $power
+        $state['installed']['dcu'] = [string]$inv['Dcu']['Version']
+        $state['installed']['appCode'] = [string]$inv['Dcu']['AppCode']
+        $state['installed']['bios'] = [string]$inv['SmbiosVersion']
+
+        # DCU bootstrap (bundle-first; -NoDownload unless the tenant opts out).
+        $dcu = $inv['Dcu']
+        if (-not $dcu['CliPath']) {
+            Write-DcuLog "dcu-cli.exe not found; running Install-DCU.ps1." -Level WARN
+            $installer = Join-Path $Root 'Install-DCU.ps1'
+            if (-not (Test-Path -Path $installer -PathType Leaf)) {
+                return (Save-DcuOutcome -State $state -Result 'Failed' -Reason 'InstallerMissing' -Detail $installer -ExitCode 2 -Mode 'Worker')
+            }
+            $installLog = Join-Path $script:DcuLogRoot "install-$($script:DcuRunStamp).log"
+            $installArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $installer, '-InstallSource', $Root, '-LogPath', $installLog)
+            if ($config['InstallNoDownload']) { $installArgs += '-NoDownload' }
+            & $script:PsExe @installArgs 2>$null | Out-Null
+            Write-DcuLog "Install-DCU exit: $LASTEXITCODE (log $installLog)"
+            $dcu = Get-DcuInfo
+            if (-not $dcu['CliPath']) {
+                return (Save-DcuOutcome -State $state -Result 'Failed' -Reason 'DcuMissing' -Detail 'Install-DCU did not produce dcu-cli.exe' -ExitCode 2 -Mode 'Worker')
+            }
+        }
+
+        # E8: DCMS is required by dcu-cli. One start attempt, then defer.
+        $svcBefore = Get-DcuServiceState
+        if ($svcBefore -ne 'Running' -and $svcBefore -ne 'Absent') {
+            Write-DcuLog "DCMS is $svcBefore; attempting one start." -Level WARN
+            try { Start-Service -Name 'DellClientManagementService' -ErrorAction Stop; Start-Sleep -Seconds 10 } catch { }
+            $svcBefore = Get-DcuServiceState
+        }
+        if ($svcBefore -ne 'Running' -and $svcBefore -ne 'Absent') {
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'DCMSDown' -Detail $svcBefore -ExitCode 6 -Mode 'Worker')
+        }
+
+        if (-not (Test-DcuWindow -Start $config['WindowStart'] -End $config['WindowEnd'])) {
+            Write-DcuLog "Outside the local window ($($config['WindowStart'])-$($config['WindowEnd']))." -Level INFO
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'OutsideWindow' -ExitCode 6 -Mode 'Worker')
+        }
+
+        # E6: never reuse a report directory.
+        $reportDir = Join-Path $script:DcuLogRoot "scan-$($script:DcuRunStamp)"
+        if (Test-Path -Path $reportDir) { Remove-Item -Path $reportDir -Recurse -Force -ErrorAction SilentlyContinue }
+        $scanLog = Join-Path $script:DcuLogRoot "scan-$($script:DcuRunStamp).log"
+        $scanExit = Invoke-DcuScan -CliPath ([string]$dcu['CliPath']) -ReportDir $reportDir -LogPath $scanLog
+
+        $packages = @(Get-DcuPackageReport -ReportDir $reportDir)
+        # Catalog as fetched by this scan: mtime of the report DCU wrote from it.
+        $catalogXml = Join-Path $reportDir 'DCUApplicableUpdates.xml'
+        if (Test-Path -Path $catalogXml -PathType Leaf) {
+            $state['catalogDate'] = (Get-Item -Path $catalogXml).LastWriteTimeUtc.ToString('yyyy-MM-dd')
+        }
+        if ($packages.Count -eq 0) {
+            if (Test-DcuScanNetworkFailure -Code $scanExit) {
+                return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'Network' -Detail "scan exit $scanExit" -ExitCode 6 -Mode 'Worker')
+            }
+            Write-DcuLog "Scan produced no packages and no network signature (exit $scanExit); treating as current." -Level WARN
+            return (Save-DcuOutcome -State $state -Result 'Current' -ExitCode 0 -Mode 'Worker')
+        }
+
+        $plan = Get-DcuPlan -Packages $packages
+        $firmware = @($plan['Firmware'])
+        $drivers  = @($plan['Drivers'])
+        $held     = @($plan['Held'])
+        $state['held'] = Get-DcuHeldSummary -Packages $held
+
+        $onAc      = [bool]$power['OnAc']
+        $hasBattery = [bool]$power['HasBattery']
+        $batteryPct = $power['BatteryPercent']
+
+        $biosReady = $true
+        $biosReason = 'NoAC'
+        if ($firmware.Count -gt 0) {
+            if (-not $onAc) {
+                $biosReady = $false
+                $biosReason = 'NoAC'
+            }
+            elseif ($hasBattery -and $null -ne $batteryPct -and [int]$batteryPct -lt [int]$config['BiosMinBattery']) {
+                $biosReady = $false
+                $biosReason = 'LowBattery'
+            }
+        }
+
+        $severity = @($config['UpdateSeverity'] -split ',' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ -ne '' })
+        if ($severity.Count -eq 0) { $severity = @('critical', 'security') }
+
+        if ($firmware.Count -gt 0 -and $biosReady) {
+            return (Invoke-DcuFirmwareRun -State $state -Packages $firmware -Severity $severity -Config $config)
+        }
+        if ($drivers.Count -gt 0) {
+            return (Invoke-DcuDriverRun -State $state -Packages $drivers -Severity $severity -Config $config -BatteryPercent $batteryPct -HasBattery $hasBattery)
+        }
+        if ($firmware.Count -gt 0) {
+            Write-DcuLog "Firmware is owed but not eligible ($biosReason)." -Level WARN
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason $biosReason -ExitCode 6 -Mode 'Worker')
+        }
+        if ($held.Count -gt 0) {
+            Write-DcuLog "Every outstanding package is in a held category; deferring (HeldByPolicy)." -Level WARN
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'HeldByPolicy' -ExitCode 6 -Mode 'Worker')
+        }
+        return (Save-DcuOutcome -State $state -Result 'Current' -ExitCode 0 -Mode 'Worker')
+    }
+    finally {
+        Exit-DcuMutex
+    }
+}
+
+function Invoke-DcuFirmwareRun {
+    param($State, [object[]]$Packages, [string[]]$Severity, $Config)
+
+    $allow = @(Get-DcuAllowList -Packages $Packages)
+    if ($allow.Count -eq 0) {
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'HeldByPolicy' -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+    }
+
+    # Hold gate: prove the persistent hold BEFORE the flash is staged. A hold
+    # that cannot be proven is not a hold, and a staged flash without one can
+    # sleep before the reboot and never land.
+    if (-not (Save-DcuHold -Minutes 90)) {
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'HoldUnprovable' -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+    }
+    $State['holdArmed'] = $true
+
+    Enter-DcuProcessHold
+    $engineLog = Join-Path $script:DcuLogRoot "engine-$($script:DcuRunStamp)-firmware.log"
+    try {
+        $powerNow = Get-DcuPowerState
+        if (-not $powerNow['OnAc']) {
+            Write-DcuLog "AC vanished between the gate and the engine call; aborting before invoke." -Level ERROR
+            $null = Restore-DcuHold
+            $State['holdArmed'] = $false
+            return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'NoAC' -Detail 'AC lost after gate' -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+        }
+        $code = Invoke-DcuEngine -UpdateType @('bios', 'firmware') -UpdateSeverity $Severity -DeviceCategory $allow -BiosPassword $Config['BiosPassword'] -LogPath $engineLog
+    }
+    finally {
+        Exit-DcuProcessHold
+    }
+
+    if ($code -eq 3010) {
+        $target = ''
+        foreach ($p in $Packages) {
+            if ([string]$p.Class -eq 'bios') { $target = [string]$p.Version; break }
+        }
+        if ($target -eq '') { $target = Get-DcuSmbiosVersion }
+        $State['staged'] = @{
+            target       = $target
+            attempts     = 1
+            firstSeenUtc = ConvertTo-DcuUtcString (Get-Date)
+        }
+        $State['applied'] = @($Packages | ForEach-Object { [string]$_.Name })
+        Write-DcuLog "Firmware staged (target $target); reboot is RMM-owned, hold kept." -Level SUCCESS
+        return (Save-DcuOutcome -State $State -Result 'Staged' -ExitCode 3010 -Class 'firmware' -Mode 'Worker')
+    }
+
+    if ($code -eq 0) {
+        $null = Restore-DcuHold
+        $State['holdArmed'] = $false
+        $State['applied'] = @($Packages | ForEach-Object { [string]$_.Name })
+        return (Save-DcuOutcome -State $State -Result 'Current' -ExitCode 0 -Class 'firmware' -Mode 'Worker')
+    }
+
+    # Failure path. Restore the hold; the engine already resumed protection.
+    $null = Restore-DcuHold
+    $State['holdArmed'] = $false
+
+    $powerAfter = Get-DcuPowerState
+    if (-not $powerAfter['OnAc']) {
+        Write-DcuLog "Firmware failed and AC is now absent; recording Deferred(NoAC) with an anomaly flag." -Level WARN
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'NoAC' -Detail "engine exit $code, AC lost" -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+    }
+
+    if (Find-DcuEngineMarker -LogPath $engineLog -Patterns @('exit 7') -ne '') {
+        if ([string]::IsNullOrWhiteSpace([string]$Config['BiosPassword'])) {
+            $State['biosPassword'] = 'absent'
+            Write-DcuLog "BIOS refused the run: password required but no credential provisioned." -Level WARN
+            return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'NeedsBiosPassword' -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+        }
+        $State['biosPassword'] = 'rejected'
+        Write-DcuLog "BIOS rejected the provisioned credential." -Level ERROR
+        return (Save-DcuOutcome -State $State -Result 'Failed' -Reason 'BiosPasswordRejected' -ExitCode 1 -Class 'firmware' -Mode 'Worker')
+    }
+
+    if (Find-DcuEngineMarker -LogPath $engineLog -Patterns @('Unhandled exit code 5') -ne '') {
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'RebootPending' -Detail 'dcu-cli exit 5' -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+    }
+
+    if (Find-DcuEngineMarker -LogPath $engineLog -Patterns @('Dell Client Management Service issue') -ne '') {
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'DCMSDown' -Detail "engine exit $code" -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+    }
+
+    return (Save-DcuOutcome -State $State -Result 'Failed' -Reason 'EngineError' -Detail "engine exit $code" -ExitCode 1 -Class 'firmware' -Mode 'Worker')
+}
+
+function Invoke-DcuDriverRun {
+    param($State, [object[]]$Packages, [string[]]$Severity, $Config, $BatteryPercent, [bool]$HasBattery)
+
+    $floor = [int]$Config['DriverMinBattery']
+    if ($HasBattery -and $null -ne $BatteryPercent -and [int]$BatteryPercent -lt $floor) {
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'LowBattery' -Detail "battery $BatteryPercent% < $floor%" -ExitCode 6 -Class 'driver' -Mode 'Worker')
+    }
+
+    $allow = @(Get-DcuAllowList -Packages $Packages)
+    if ($allow.Count -eq 0) {
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'HeldByPolicy' -ExitCode 6 -Class 'driver' -Mode 'Worker')
+    }
+
+    Enter-DcuProcessHold
+    $engineLog = Join-Path $script:DcuLogRoot "engine-$($script:DcuRunStamp)-driver.log"
+    try {
+        $code = Invoke-DcuEngine -UpdateType @('driver') -UpdateSeverity $Severity -DeviceCategory $allow -LogPath $engineLog
+    }
+    finally {
+        Exit-DcuProcessHold
+    }
+
+    if ($code -eq 0 -or $code -eq 3010) {
+        $State['applied'] = @($Packages | ForEach-Object { [string]$_.Name })
+        return (Save-DcuOutcome -State $State -Result 'Current' -ExitCode $code -Class 'driver' -Mode 'Worker')
+    }
+
+    if (Find-DcuEngineMarker -LogPath $engineLog -Patterns @('exit 6') -ne '') {
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'Busy' -Detail 'dcu-cli exit 6' -ExitCode 6 -Class 'driver' -Mode 'Worker')
+    }
+    if (Find-DcuEngineMarker -LogPath $engineLog -Patterns @('Dell Client Management Service issue') -ne '') {
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'DCMSDown' -Detail "engine exit $code" -ExitCode 6 -Class 'driver' -Mode 'Worker')
+    }
+    return (Save-DcuOutcome -State $State -Result 'Failed' -Reason 'EngineError' -Detail "engine exit $code" -ExitCode 1 -Class 'driver' -Mode 'Worker')
+}
+
+# ==============================================================================
+# Verify (post-boot)
+# ==============================================================================
+function Invoke-Verify {
+    $state = Read-DcuState
+    if ($state['result'] -ne 'Staged') {
+        Write-DcuLog "Verify: nothing staged; no action."
+        return 0
+    }
+
+    if (-not (Enter-DcuMutex)) {
+        Write-DcuLog "Verify: another run holds the mutex; skipping this boot." -Level WARN
+        return 0
+    }
+
+    try {
+        $target  = [string]$state['staged']['target']
+        $current = Get-DcuSmbiosVersion
+        $matches = ($target -ne '' -and $current -ne '' -and $current.Trim() -ieq $target.Trim())
+
+        if ($matches) {
+            Write-DcuLog "Verify: SMBIOS $current matches staged target $target; flash landed." -Level SUCCESS
+            $null = Restore-DcuHold
+            $state['holdArmed'] = $false
+            $state['result'] = 'Current'
+            $state['reason'] = $null
+            $state['detail'] = $null
+            $state['exitCode'] = 0
+            $state['staged'] = @{ target = ''; attempts = 0; firstSeenUtc = $null }
+            $state['installed']['bios'] = $current
+
+            if ((Get-DcuBitLockerState) -ne 'On') {
+                Write-DcuLog "Verify: protection is not On after the flash boot; asking the engine to resume." -Level WARN
+                $resumeLog = Join-Path $script:DcuLogRoot "engine-$($script:DcuRunStamp)-resume.log"
+                $null = Invoke-DcuEngine -ResumeOnly -LogPath $resumeLog
+            }
+            return (Save-DcuOutcome -State $state -Result 'Current' -ExitCode 0 -Mode 'Verify')
+        }
+
+        $attempts = [int]$state['staged']['attempts']
+        Write-DcuLog "Verify: SMBIOS $current does not match target $target (attempts $attempts)." -Level ERROR
+
+        if ($attempts -lt 2) {
+            # One more boot, with protection suspended again for the reboot.
+            $resuspendLog = Join-Path $script:DcuLogRoot "engine-$($script:DcuRunStamp)-resuspend.log"
+            $null = Invoke-DcuEngine -SuspendOnly -LogPath $resuspendLog
+            $state['staged']['attempts'] = 2
+            $state['holdArmed'] = (Test-DcuHoldActive)
+            Write-DcuLog "Verify: re-suspended protection; exactly one more RMM reboot is allowed." -Level WARN
+            return (Save-DcuOutcome -State $state -Result 'Staged' -Reason 'FlashNotLanded' -Detail "attempt 1 did not change SMBIOS" -ExitCode 3010 -Mode 'Verify')
+        }
+
+        # Chain exhausted. Resume protection, never retry the flash.
+        $resumeLog = Join-Path $script:DcuLogRoot "engine-$($script:DcuRunStamp)-resume.log"
+        $null = Invoke-DcuEngine -ResumeOnly -LogPath $resumeLog
+        $state['holdArmed'] = $false
+        $state['staged'] = @{ target = ''; attempts = 0; firstSeenUtc = $null }
+        return (Save-DcuOutcome -State $state -Result 'Failed' -Reason 'FlashNotLanded' -Detail "SMBIOS $current, target $target, 2 attempts" -ExitCode 1 -Mode 'Verify')
+    }
+    finally {
+        Exit-DcuMutex
+    }
+}
+
+# ==============================================================================
+# Trigger (Ninja-side: do nothing but hand the work to the task)
+# ==============================================================================
+function Invoke-Trigger {
+    & schtasks /run /tn 'DellFleet-Run' 2>$null | Out-Null
+    $code = $LASTEXITCODE
+    if ($code -ne 0) {
+        Write-DcuLog "schtasks /run DellFleet-Run failed with exit $code; is Register-DcuTasks.ps1 run?" -Level ERROR
+        return 1
+    }
+    Write-DcuLog "DellFleet-Run triggered."
+    return 0
+}
+
+# ==============================================================================
+# Publish (state.json -> Ninja custom fields)
+# ==============================================================================
+function Invoke-NinjaPropertySet {
+    param([string]$Name, [string]$Value)
+    if (-not (Get-Command 'Ninja-Property-Set' -ErrorAction SilentlyContinue)) {
+        Write-DcuLog "Ninja-Property-Set absent; field '$Name' not updated. Value: $Value" -Level WARN
+        return
+    }
+    $oldInfo = $InformationPreference
+    $oldVerbose = $VerbosePreference
+    try {
+        $InformationPreference = 'SilentlyContinue'
+        $VerbosePreference = 'SilentlyContinue'
+        try { Ninja-Property-Set -Name $Name -Value $Value | Out-Null }
+        catch { Ninja-Property-Set $Name $Value | Out-Null }
+    }
+    finally {
+        $InformationPreference = $oldInfo
+        $VerbosePreference = $oldVerbose
+    }
+}
+
+function Invoke-NinjaPropertySetPiped {
+    param([string]$Name, [string]$Html)
+    $localCard = Join-Path $script:DcuLogRoot "status-card-$($script:DcuRunStamp).html"
+    try { Set-Content -Path $localCard -Value $Html -Encoding ASCII } catch { }
+    if (-not (Get-Command 'Ninja-Property-Set-Piped' -ErrorAction SilentlyContinue)) {
+        Write-DcuLog "Ninja-Property-Set-Piped absent; card written to $localCard" -Level WARN
+        return
+    }
+    $oldInfo = $InformationPreference
+    $oldVerbose = $VerbosePreference
+    try {
+        $InformationPreference = 'SilentlyContinue'
+        $VerbosePreference = 'SilentlyContinue'
+        $Html | Ninja-Property-Set-Piped -Name $Name
+    }
+    finally {
+        $InformationPreference = $oldInfo
+        $VerbosePreference = $oldVerbose
+    }
+}
+
+function Escape-DcuHtml {
+    param([string]$Text)
+    return [System.Net.WebUtility]::HtmlEncode($Text)
+}
+
+function Build-DcuStatusCard {
+    param([string]$Installed, [string]$Result, [string]$Reboot, [string]$Password, [object[]]$Held, [string]$LogPath)
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add('<div class="card flex-grow-1" style="background: #ffffff; border-radius: 10px; margin: 0 8px;">')
+    $lines.Add('<div class="card-title-box"><div class="card-title">Dell DCU Update</div></div>')
+    $lines.Add('<div class="card-body"><p class="card-text">')
+    $lines.Add('<b>Installed version:</b> ' + (Escape-DcuHtml $Installed) + '<br />')
+    $lines.Add('<b>Last run:</b> ' + (Escape-DcuHtml $Result) + '<br />')
+    $lines.Add('<b>Reboot required:</b> ' + (Escape-DcuHtml $Reboot) + '<br />')
+    $lines.Add('<b>BIOS password:</b> ' + (Escape-DcuHtml $Password) + '<br />')
+    if ($null -ne $Held -and @($Held).Count -gt 0) {
+        foreach ($h in @($Held)) {
+            $line = "Held: $($h['name']) ($($h['category']), $($h['severity']))"
+            $lines.Add('<b>Held package:</b> ' + (Escape-DcuHtml $line) + '<br />')
+        }
+    }
+    $lines.Add('<b>Run log:</b> ' + (Escape-DcuHtml $LogPath))
+    $lines.Add('</p></div></div>')
+    return ($lines -join '')
+}
+
+function Invoke-Publish {
+    $state = Read-DcuState
+    $installed = Get-DcuInstalledText
+    $result = Get-DcuDeferralText -State $state
+    $reboot = Get-DcuRebootAgeText -State $state
+    $password = [string]$state['biosPassword']
+    if ($password -eq '') { $password = 'absent' }
+
+    Invoke-NinjaPropertySet -Name $script:FieldResult  -Value $result
+    Invoke-NinjaPropertySet -Name $script:FieldReboot  -Value $(if ($state['exitCode'] -eq 3010) { 'yes' } else { 'no' })
+    Invoke-NinjaPropertySet -Name $script:FieldVersion -Value $installed
+
+    $card = Build-DcuStatusCard -Installed $installed -Result $result -Reboot $reboot -Password $password -Held @($state['held']) -LogPath ([string]$state['logPath'])
+    Invoke-NinjaPropertySetPiped -Name $script:FieldCard -Html $card
+
+    Write-DcuLog "Publish: version='$installed' result='$result' reboot='$reboot' password='$password'"
+    return 0
+}
+
+# ==============================================================================
+# NetworkApply (assisted lane: one held category, operator-invoked)
+# ==============================================================================
+function Invoke-NetworkApply {
+    if (-not (Test-DcuAdmin)) {
+        Write-DcuLog "NetworkApply must run as Administrator." -Level ERROR
+        return 1
+    }
+    $config = Get-DcuConfig
+    $state  = Read-DcuState
+
+    if (-not (Enter-DcuMutex)) {
+        return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'Busy' -ExitCode 6 -Mode 'NetworkApply')
+    }
+
+    try {
+        $inv = Get-DcuInventory
+        if (-not [bool]$inv['Power']['OnAc']) {
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'NoAC' -ExitCode 6 -Mode 'NetworkApply')
+        }
+        if (-not (Test-DcuWindow -Start $config['WindowStart'] -End $config['WindowEnd'])) {
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'OutsideWindow' -ExitCode 6 -Mode 'NetworkApply')
+        }
+
+        $dcu = $inv['Dcu']
+        if (-not $dcu['CliPath']) {
+            return (Save-DcuOutcome -State $state -Result 'Failed' -Reason 'DcuMissing' -ExitCode 2 -Mode 'NetworkApply')
+        }
+
+        $wifi = ($inv['NetworkKind'] -eq 'wifi')
+        $profile = $null
+        if ($wifi) {
+            $profile = Get-DcuWlanProfileName -Configured $config['WifiProfile']
+            if ($profile) {
+                $null = Set-DcuWlanAutoConnect -Profile $profile
+            }
+            else {
+                Write-DcuLog "No WLAN profile discovered; the guard can only restart WlanSvc." -Level WARN
+            }
+        }
+
+        $severity = @($config['UpdateSeverity'] -split ',' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ -ne '' })
+        if ($severity.Count -eq 0) { $severity = @('critical', 'security') }
+
+        Enter-DcuProcessHold
+        $engineLog = Join-Path $script:DcuLogRoot "engine-$($script:DcuRunStamp)-$Category.log"
+        try {
+            $code = Invoke-DcuEngine -UpdateType @('driver') -UpdateSeverity $severity -DeviceCategory @($Category) -LogPath $engineLog
+        }
+        finally {
+            Exit-DcuProcessHold
+        }
+
+        if ($wifi) {
+            $null = Restart-DcuWlanService
+            if ($config['ProbeHost'] -ne '') {
+                Start-Sleep -Seconds 15
+                if (Test-DcuTcp -Target $config['ProbeHost'] -Port ([int]$config['ProbePort'])) {
+                    Write-DcuLog "Post-apply probe reached $($config['ProbeHost']):$($config['ProbePort'])." -Level SUCCESS
+                }
+                else {
+                    Write-DcuLog "Post-apply probe FAILED for $($config['ProbeHost']):$($config['ProbePort'])." -Level ERROR
+                    return (Save-DcuOutcome -State $state -Result 'Failed' -Reason 'NetworkUnreachable' -Detail "engine exit $code" -ExitCode 1 -Class $Category -Mode 'NetworkApply')
+                }
+            }
+        }
+
+        if ($code -eq 0 -or $code -eq 3010) {
+            return (Save-DcuOutcome -State $state -Result 'Current' -ExitCode $code -Class $Category -Mode 'NetworkApply')
+        }
+        return (Save-DcuOutcome -State $state -Result 'Failed' -Reason 'EngineError' -Detail "engine exit $code" -ExitCode 1 -Class $Category -Mode 'NetworkApply')
+    }
+    finally {
+        Exit-DcuMutex
+    }
+}
+
+# ==============================================================================
+# Main
+# ==============================================================================
+Write-DcuLog "=== Invoke-DcuUpdate mode=$Mode runId=$script:DcuRunId ==="
+Write-DcuLog "Root=$Root Log=$script:DcuLogPath"
+
+if ($Mode -ne 'Preflight' -and $Mode -ne 'Publish' -and $Mode -ne 'Trigger') {
+    if (-not (Test-DcuAdmin)) {
+        Write-DcuLog "Mode $Mode requires Administrator." -Level ERROR
+        exit 1
+    }
+}
+
+switch ($Mode) {
+    'Preflight'    { exit (Invoke-Preflight) }
+    'Worker'       { exit (Invoke-Worker) }
+    'Verify'       { exit (Invoke-Verify) }
+    'Trigger'      { exit (Invoke-Trigger) }
+    'Publish'      { exit (Invoke-Publish) }
+    'NetworkApply' { exit (Invoke-NetworkApply) }
+}

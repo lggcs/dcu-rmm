@@ -1,0 +1,879 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Shared helpers for the DCU-RMM fleet scripts. Dot-source only.
+
+.DESCRIPTION
+    One place for: logging, state read/write, the power and pending-reboot
+    probes, the evening window, the sleep hold (in-process + persistent), the
+    single-runner mutex, the DCU report parser, the category allow-list and the
+    engine invocation.
+
+    PowerShell 5.1 / ISE. ASCII only. Set-StrictMode 3.0.
+
+    Design rules this file implements (FLEET-DEPLOYMENT-PLAN.md):
+      - state.json is the single source of truth, written atomically;
+      - side effect first, then state, so a crash leaves an orphan the next run
+        repairs rather than a phantom lock-out;
+      - no epoch arithmetic (PS 5.1 %s is timezone-broken);
+      - the mutex is taken before any hold or state mutation.
+#>
+
+Set-StrictMode -Version 3.0
+$ErrorActionPreference = 'Stop'
+
+# --- Identity / versions -------------------------------------------------------
+$script:DcuScriptVersion = '1.0.0'
+$script:DcuPolicyVersion = '2026-12-04.1'
+$script:DcuSchemaVersion = 1
+
+if (-not $PSScriptRoot) { $PSScriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path }
+$script:DcuScriptRoot = $PSScriptRoot
+
+# --- Paths ---------------------------------------------------------------------
+$script:DcuRoot      = Join-Path $env:ProgramData 'DellFleet'
+$script:DcuStatePath = Join-Path $script:DcuRoot 'state.json'
+$script:DcuHoldPath  = Join-Path $script:DcuRoot 'hold.json'
+$script:DcuLogRoot   = Join-Path $env:SystemDrive 'Temp\DellUpdateLogs'
+$script:DcuRunStamp  = (Get-Date).ToString('yyyyMMdd-HHmmss')
+$script:DcuRunId     = ([guid]::NewGuid().ToString('n')).Substring(0, 12)
+$script:DcuLogPath   = Join-Path $script:DcuLogRoot "dcu-rmm-$($script:DcuRunStamp)-$($script:DcuRunId).log"
+$script:DcuMutexName = 'Global\DellFleet-Apply'
+$script:DcuMutex     = $null
+
+foreach ($dir in @($script:DcuRoot, $script:DcuLogRoot)) {
+    if (-not (Test-Path -Path $dir -PathType Container)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+}
+
+# --- Policy constants ----------------------------------------------------------
+# Held categories per apply class. dcu-cli has no per-package exclude, so this
+# map is the whole exclusion policy: a category listed here never enters an
+# unattended allow-list. network: the Intel 8260 field incident. storage
+# (driver class only): a boot-critical RST/RAID/AHCI swap has no remote repair.
+$script:DcuDenyByClass = @{
+    'firmware' = @('network')
+    'driver'   = @('network', 'storage')
+}
+
+# Power scheme GUIDs (documented Windows settings, stable since Vista).
+$script:DcuSubSleep   = '238c9fa8-0aad-41ed-83f4-97be242c8f20'
+$script:DcuStandby    = '29f6c1db-86da-48c5-9fdb-f2b67b1f44da'
+$script:DcuHibernate  = '9d7815a6-7ee4-497e-8888-515a05f02364'
+$script:DcuSubDisk    = '0012ee47-9041-4b5d-9b77-535fba8b1442'
+$script:DcuDiskIdle   = '6738e2c4-e8a5-4a42-b16a-e040e769756e'
+$script:DcuSubButtons = '4f971e89-eebd-4455-a8de-9e59040e7347'
+$script:DcuLidAction  = '5ca83367-6e45-459f-a27b-476b1d01c936'
+
+# ==============================================================================
+# Logging
+# ==============================================================================
+function Write-DcuLog {
+    param(
+        [Parameter(Mandatory = $true, Position = 0)][string]$Message,
+        [ValidateSet('INFO', 'WARN', 'ERROR', 'SUCCESS')][string]$Level = 'INFO'
+    )
+    $stamp = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+    $line = "[$stamp] [$Level] $Message"
+    try {
+        Add-Content -Path $script:DcuLogPath -Value $line -Encoding ASCII -ErrorAction SilentlyContinue
+    }
+    catch { }
+    switch ($Level) {
+        'ERROR'   { Write-Host $line -ForegroundColor Red }
+        'WARN'    { Write-Host $line -ForegroundColor Yellow }
+        'SUCCESS' { Write-Host $line -ForegroundColor Green }
+        default   { Write-Host $line }
+    }
+}
+
+function Get-PropertySafe {
+    param(
+        [Parameter(Mandatory = $true, Position = 0)]$Object,
+        [Parameter(Mandatory = $true, Position = 1)][string]$Name
+    )
+    if ($null -eq $Object) { return $null }
+    $prop = $Object.PSObject.Properties | Where-Object { $_.Name -ieq $Name } | Select-Object -First 1
+    if ($prop) { return $prop.Value }
+    return $null
+}
+
+function Test-DcuAdmin {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltinRole]::Administrator)
+}
+
+# ==============================================================================
+# Config (Ninja script variables arrive as environment variables)
+# ==============================================================================
+function Get-DcuSetting {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [string]$Default = ''
+    )
+    $value = [Environment]::GetEnvironmentVariable($Name)
+    if ([string]::IsNullOrWhiteSpace($value)) { return $Default }
+    return $value.Trim()
+}
+
+function Get-DcuConfig {
+    return @{
+        WindowStart       = Get-DcuSetting -Name 'dcuWindowStart'       -Default '20:00'
+        WindowEnd         = Get-DcuSetting -Name 'dcuWindowEnd'         -Default '05:59'
+        BiosMinBattery    = [int](Get-DcuSetting -Name 'dcuBiosMinBattery'   -Default '30')
+        DriverMinBattery  = [int](Get-DcuSetting -Name 'dcuDriverMinBattery' -Default '20')
+        BiosPassword      = Get-DcuSetting -Name 'dcuBiosPassword'      -Default ''
+        UpdateSeverity    = Get-DcuSetting -Name 'dcuUpdateSeverity'    -Default 'critical,security'
+        AllowReboot       = ((Get-DcuSetting -Name 'dcuAllowReboot' -Default 'no') -in @('yes', 'true', '1'))
+        WifiProfile       = Get-DcuSetting -Name 'dcuWifiProfile'       -Default ''
+        ProbeHost         = Get-DcuSetting -Name 'dcuProbeHost'         -Default ''
+        ProbePort         = [int](Get-DcuSetting -Name 'dcuProbePort'   -Default '443')
+        InstallNoDownload = ((Get-DcuSetting -Name 'dcuInstallNoDownload' -Default 'yes') -in @('yes', 'true', '1'))
+    }
+}
+
+# ==============================================================================
+# Time helpers (local time only; no epoch conversion)
+# ==============================================================================
+function ConvertTo-DcuUtcString {
+    param([datetime]$Value)
+    return $Value.ToUniversalTime().ToString('o')
+}
+
+function ConvertFrom-DcuUtcString {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $null }
+    try {
+        return [datetime]::Parse($Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+    }
+    catch { return $null }
+}
+
+function Test-DcuWindow {
+    param([string]$Start = '20:00', [string]$End = '05:59')
+    try {
+        $from = [TimeSpan]::Parse($Start, [Globalization.CultureInfo]::InvariantCulture)
+        $to   = [TimeSpan]::Parse($End,   [Globalization.CultureInfo]::InvariantCulture)
+    }
+    catch {
+        Write-DcuLog "Window '$Start-$End' is not parseable; treating as inside." -Level WARN
+        return $true
+    }
+    $now = (Get-Date).TimeOfDay
+    if ($from -eq $to) { return $true }
+    if ($from -lt $to) { return ($now -ge $from -and $now -le $to) }
+    return ($now -ge $from -or $now -le $to)
+}
+
+# ==============================================================================
+# Probes
+# ==============================================================================
+function Get-DcuPowerState {
+    $result = @{ OnAc = $false; BatteryPercent = $null; HasBattery = $false }
+    $batteries = @()
+    try { $batteries = @(Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue) } catch { $batteries = @() }
+    $first = $null
+    if ($batteries.Count -gt 0) { $first = $batteries[0] }
+    if ($null -ne $first) {
+        $result.HasBattery = $true
+        $status = Get-PropertySafe $first 'BatteryStatus'
+        $pct    = Get-PropertySafe $first 'EstimatedChargeRemaining'
+        if ($null -ne $status) { $result.OnAc = ([int]$status -eq 2) }
+        if ($null -ne $pct)    { $result.BatteryPercent = [int]$pct }
+    }
+    return $result
+}
+
+function Get-DcuPendingReboot {
+    $reasons = @()
+    try {
+        if (Test-Path -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') {
+            $reasons += 'CBS'
+        }
+    }
+    catch { }
+    try {
+        if (Test-Path -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') {
+            $reasons += 'WindowsUpdate'
+        }
+    }
+    catch { }
+    try {
+        $sm = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name 'PendingFileRenameOperations' -ErrorAction SilentlyContinue
+        $pfro = Get-PropertySafe $sm 'PendingFileRenameOperations'
+        if ($null -ne $pfro -and @($pfro).Count -gt 0) { $reasons += 'PendingFileRename' }
+    }
+    catch { }
+    return $reasons
+}
+
+function Get-DcuSmbiosVersion {
+    try {
+        $bios = Get-CimInstance -ClassName Win32_BIOS -ErrorAction SilentlyContinue
+        $v = Get-PropertySafe $bios 'SMBIOSBIOSVersion'
+        if ($null -ne $v) { return ([string]$v).Trim() }
+    }
+    catch { }
+    return ''
+}
+
+function Get-DcuInfo {
+    $result = @{ CliPath = $null; AppCode = $null; Version = $null }
+    $reg = 'HKLM:\SOFTWARE\DELL\UpdateService\Clients\CommandUpdate\Preferences\Settings'
+    if (Test-Path -Path $reg) {
+        $keyObj = $null
+        try { $keyObj = Get-ItemProperty -Path $reg -ErrorAction SilentlyContinue } catch { $keyObj = $null }
+        if ($null -ne $keyObj) {
+            $appCode = Get-PropertySafe $keyObj 'AppCode'
+            $version = Get-PropertySafe $keyObj 'ProductVersion'
+            if ($null -ne $appCode)  { $result.AppCode = [string]$appCode }
+            if ($null -ne $version)  { $result.Version = [string]$version }
+        }
+    }
+    $candidates = @()
+    if ($result.AppCode -eq 'Classic') {
+        $candidates += 'C:\Program Files (x86)\Dell\CommandUpdate\dcu-cli.exe'
+    }
+    $candidates += 'C:\Program Files\Dell\CommandUpdate\dcu-cli.exe'
+    $candidates += 'C:\Program Files (x86)\Dell\CommandUpdate\dcu-cli.exe'
+    foreach ($c in $candidates) {
+        if (Test-Path -Path $c -PathType Leaf) { $result.CliPath = $c; break }
+    }
+    return $result
+}
+
+function Get-DcuServiceState {
+    try {
+        $svc = Get-Service -Name 'DellClientManagementService' -ErrorAction SilentlyContinue
+        if ($null -ne $svc) { return [string]$svc.Status }
+    }
+    catch { }
+    return 'Absent'
+}
+
+function Get-DcuBitLockerState {
+    try {
+        $vol = Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction SilentlyContinue
+        if ($null -ne $vol) {
+            $prot = Get-PropertySafe $vol 'ProtectionStatus'
+            if ($null -ne $prot) { return [string]$prot }
+        }
+    }
+    catch { }
+    return 'Unknown'
+}
+
+function Get-DcuNetworkKind {
+    try {
+        $up = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })
+        foreach ($a in $up) {
+            $name = [string](Get-PropertySafe $a 'Name')
+            $desc = [string](Get-PropertySafe $a 'InterfaceDescription')
+            if (($name -match 'Wi-?Fi|Wireless|WLAN') -or ($desc -match 'Wi-?Fi|Wireless|WLAN')) { return 'wifi' }
+        }
+        foreach ($a in $up) {
+            $desc = [string](Get-PropertySafe $a 'InterfaceDescription')
+            if ($desc -match 'Ethernet|GbE|I219|I225') { return 'wired' }
+        }
+        if ($up.Count -gt 0) { return 'other' }
+    }
+    catch { }
+    return 'none'
+}
+
+function Get-DcuInventory {
+    $power   = Get-DcuPowerState
+    $pending = Get-DcuPendingReboot
+    $dcu     = Get-DcuInfo
+    $config  = Get-DcuConfig
+    $lidAc   = $null
+    $lidDc   = $null
+    $scheme  = Get-DcuActiveScheme
+    if ($scheme) {
+        $lidAc = Get-DcuPowerSettingValue -Scheme $scheme -Sub $script:DcuSubButtons -Setting $script:DcuLidAction -Kind 'ACSettingIndex'
+        $lidDc = Get-DcuPowerSettingValue -Scheme $scheme -Sub $script:DcuSubButtons -Setting $script:DcuLidAction -Kind 'DCSettingIndex'
+    }
+    $powerModes = ''
+    try { $powerModes = ((& powercfg /a 2>$null) -join ' ').Trim() } catch { }
+    return @{
+        Power          = $power
+        PendingReboot  = $pending
+        Dcu            = $dcu
+        SmbiosVersion  = Get-DcuSmbiosVersion
+        DcmsStatus     = Get-DcuServiceState
+        BitLocker      = Get-DcuBitLockerState
+        NetworkKind    = Get-DcuNetworkKind
+        LidActionAc    = $lidAc
+        LidActionDc    = $lidDc
+        PowerModes     = $powerModes
+        HoldActive     = Test-DcuHoldActive
+        CredentialSet  = (-not [string]::IsNullOrWhiteSpace($config['BiosPassword']))
+        WindowInside   = (Test-DcuWindow -Start $config['WindowStart'] -End $config['WindowEnd'])
+        Scheme         = $scheme
+    }
+}
+
+# ==============================================================================
+# Sleep hold
+# ==============================================================================
+function Enter-DcuProcessHold {
+    if (-not ('Dcu.Native' -as [type])) {
+        Add-Type -Namespace Dcu -Name Native -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll")]
+public static extern uint SetThreadExecutionState(uint esFlags);
+'@
+    }
+    # ES_CONTINUOUS (0x80000000) | ES_SYSTEM_REQUIRED (0x00000001)
+    $null = [Dcu.Native]::SetThreadExecutionState([uint32]2147483649)
+    Write-DcuLog "In-process sleep hold taken (ES_CONTINUOUS|ES_SYSTEM_REQUIRED)."
+}
+
+function Exit-DcuProcessHold {
+    if (-not ('Dcu.Native' -as [type])) { return }
+    $null = [Dcu.Native]::SetThreadExecutionState([uint32]2147483648)
+    Write-DcuLog "In-process sleep hold released."
+}
+
+function Get-DcuActiveScheme {
+    $path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes'
+    if (-not (Test-Path -Path $path)) { return $null }
+    try {
+        $keyObj = Get-ItemProperty -Path $path -ErrorAction SilentlyContinue
+        $guid = Get-PropertySafe $keyObj 'ActivePowerScheme'
+        if ($null -ne $guid -and "$guid" -ne '') { return [string]$guid }
+    }
+    catch { }
+    return $null
+}
+
+function Get-DcuPowerSettingValue {
+    param(
+        [Parameter(Mandatory = $true)][string]$Scheme,
+        [Parameter(Mandatory = $true)][string]$Sub,
+        [Parameter(Mandatory = $true)][string]$Setting,
+        [Parameter(Mandatory = $true)][ValidateSet('ACSettingIndex', 'DCSettingIndex')][string]$Kind
+    )
+    $path = "HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\$Scheme\$Sub\$Setting"
+    if (-not (Test-Path -Path $path)) { return $null }
+    try {
+        $keyObj = Get-ItemProperty -Path $path -ErrorAction SilentlyContinue
+        $value = Get-PropertySafe $keyObj $Kind
+        if ($null -eq $value) { return $null }
+        return [int]$value
+    }
+    catch { return $null }
+}
+
+function Get-DcuHoldTargets {
+    return @(
+        @{ Sub = $script:DcuSubSleep;   Setting = $script:DcuStandby;   Name = 'STANDBYIDLE' },
+        @{ Sub = $script:DcuSubSleep;   Setting = $script:DcuHibernate; Name = 'HIBERNATEIDLE' },
+        @{ Sub = $script:DcuSubDisk;    Setting = $script:DcuDiskIdle;  Name = 'DISKIDLE' },
+        @{ Sub = $script:DcuSubButtons; Setting = $script:DcuLidAction; Name = 'LIDACTION' }
+    )
+}
+
+function Save-DcuHold {
+    param([int]$Minutes = 90)
+
+    $scheme = Get-DcuActiveScheme
+    if (-not $scheme) {
+        Write-DcuLog "Sleep hold: no active power scheme resolved; cannot arm." -Level ERROR
+        return $false
+    }
+
+    $targets = Get-DcuHoldTargets
+    $entries = @()
+    foreach ($t in $targets) {
+        $ac = Get-DcuPowerSettingValue -Scheme $scheme -Sub $t['Sub'] -Setting $t['Setting'] -Kind 'ACSettingIndex'
+        $dc = Get-DcuPowerSettingValue -Scheme $scheme -Sub $t['Sub'] -Setting $t['Setting'] -Kind 'DCSettingIndex'
+        $entries += @{ sub = $t['Sub']; setting = $t['Setting']; name = $t['Name']; ac = $ac; dc = $dc }
+    }
+
+    # LIDACTION is hidden by default; unhide before writing its index.
+    $null = & powercfg -attributes $script:DcuSubButtons $script:DcuLidAction -ATTRIB_HIDE 2>$null
+
+    $writes = 0
+    foreach ($t in $targets) {
+        & powercfg /setacvalueindex SCHEME_CURRENT $t['Sub'] $t['Setting'] 0 2>$null
+        if ($LASTEXITCODE -eq 0) { $writes++ }
+        & powercfg /setdcvalueindex SCHEME_CURRENT $t['Sub'] $t['Setting'] 0 2>$null
+        if ($LASTEXITCODE -eq 0) { $writes++ }
+    }
+    $null = & powercfg /setactive SCHEME_CURRENT 2>$null
+
+    # Readback is the proof; a hold that cannot be proven is not a hold.
+    foreach ($t in $targets) {
+        $ac = Get-DcuPowerSettingValue -Scheme $scheme -Sub $t['Sub'] -Setting $t['Setting'] -Kind 'ACSettingIndex'
+        $dc = Get-DcuPowerSettingValue -Scheme $scheme -Sub $t['Sub'] -Setting $t['Setting'] -Kind 'DCSettingIndex'
+        if ($null -eq $ac -or [int]$ac -ne 0) {
+            Write-DcuLog "Sleep hold readback failed for $($t['Name']) AC (value $ac)." -Level ERROR
+            return $false
+        }
+        if ($null -ne $dc -and [int]$dc -ne 0) {
+            Write-DcuLog "Sleep hold readback failed for $($t['Name']) DC (value $dc)." -Level ERROR
+            return $false
+        }
+    }
+
+    $hold = @{
+        schemaVersion = $script:DcuSchemaVersion
+        scheme        = $scheme
+        entries       = $entries
+        armedUtc      = ConvertTo-DcuUtcString (Get-Date)
+        expiresUtc    = ConvertTo-DcuUtcString ((Get-Date).AddMinutes($Minutes))
+        owner         = 'Invoke-DcuUpdate'
+        runId         = $script:DcuRunId
+    }
+    $tmp = "$($script:DcuHoldPath).tmp"
+    Set-Content -Path $tmp -Value (ConvertTo-Json -InputObject $hold -Depth 8) -Encoding ASCII
+    Move-Item -Path $tmp -Destination $script:DcuHoldPath -Force
+    Write-DcuLog "Sleep hold armed: scheme $scheme, expires in $Minutes min, $writes/8 writes accepted."
+    return $true
+}
+
+function Restore-DcuHold {
+    if (-not (Test-Path -Path $script:DcuHoldPath -PathType Leaf)) { return $true }
+    $hold = Read-DcuJsonFile -Path $script:DcuHoldPath
+    if ($null -eq $hold) {
+        Write-DcuLog "hold.json unreadable; deleting it and continuing." -Level WARN
+        Remove-Item -Path $script:DcuHoldPath -Force -ErrorAction SilentlyContinue
+        return $false
+    }
+    $scheme = [string]$hold['scheme']
+    $entries = @($hold['entries'])
+    foreach ($e in $entries) {
+        if ($null -eq $e) { continue }
+        $sub = [string]$e['sub']
+        $setting = [string]$e['setting']
+        if ($null -ne $e['ac']) { & powercfg /setacvalueindex $scheme $sub $setting ([int]$e['ac']) 2>$null }
+        if ($null -ne $e['dc']) { & powercfg /setdcvalueindex $scheme $sub $setting ([int]$e['dc']) 2>$null }
+    }
+    $null = & powercfg /setactive $scheme 2>$null
+    Remove-Item -Path $script:DcuHoldPath -Force -ErrorAction SilentlyContinue
+    Write-DcuLog "Sleep hold restored from hold.json (scheme $scheme, $($entries.Count) entries)."
+    return $true
+}
+
+function Test-DcuHoldActive {
+    if (-not (Test-Path -Path $script:DcuHoldPath -PathType Leaf)) { return $false }
+    $hold = Read-DcuJsonFile -Path $script:DcuHoldPath
+    if ($null -eq $hold) { return $false }
+    $expires = ConvertFrom-DcuUtcString ([string]$hold['expiresUtc'])
+    if ($null -eq $expires) { return $false }
+    return ((Get-Date).ToUniversalTime() -lt $expires.ToUniversalTime())
+}
+
+function Set-DcuHoldExpiry {
+    param([int]$Minutes = 90)
+    if (-not (Test-Path -Path $script:DcuHoldPath -PathType Leaf)) {
+        return (Save-DcuHold -Minutes $Minutes)
+    }
+    $hold = Read-DcuJsonFile -Path $script:DcuHoldPath
+    if ($null -eq $hold) { return (Save-DcuHold -Minutes $Minutes) }
+    $hold['expiresUtc'] = ConvertTo-DcuUtcString ((Get-Date).AddMinutes($Minutes))
+    $hold['runId'] = $script:DcuRunId
+    $tmp = "$($script:DcuHoldPath).tmp"
+    Set-Content -Path $tmp -Value (ConvertTo-Json -InputObject $hold -Depth 8) -Encoding ASCII
+    Move-Item -Path $tmp -Destination $script:DcuHoldPath -Force
+    Write-DcuLog "Sleep hold expiry refreshed to $Minutes min (staged host)."
+    return $true
+}
+
+# ==============================================================================
+# Single runner
+# ==============================================================================
+function Enter-DcuMutex {
+    try {
+        $mutex = New-Object System.Threading.Mutex($false, $script:DcuMutexName)
+        $acquired = $false
+        try {
+            $acquired = $mutex.WaitOne(0)
+        }
+        catch [System.Threading.AbandonedMutexException] {
+            Write-DcuLog "Mutex was abandoned by a dead run; taking ownership." -Level WARN
+            $acquired = $true
+        }
+        if ($acquired) {
+            $script:DcuMutex = $mutex
+            return $true
+        }
+        $mutex.Dispose()
+        return $false
+    }
+    catch {
+        Write-DcuLog "Mutex error: $($_.Exception.Message)" -Level ERROR
+        return $false
+    }
+}
+
+function Exit-DcuMutex {
+    if ($null -eq $script:DcuMutex) { return }
+    try {
+        $script:DcuMutex.ReleaseMutex()
+        $script:DcuMutex.Dispose()
+    }
+    catch { }
+    $script:DcuMutex = $null
+}
+
+# ==============================================================================
+# State (single source of truth)
+# ==============================================================================
+function Read-DcuJsonFile {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -Path $Path -PathType Leaf)) { return $null }
+    try {
+        $raw = Get-Content -Path $Path -Raw -ErrorAction Stop
+    }
+    catch { return $null }
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+    try {
+        $obj = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
+    }
+    catch { return $null }
+    return (ConvertTo-DcuHashtable $obj)
+}
+
+function ConvertTo-DcuHashtable {
+    param($InputObject)
+    if ($null -eq $InputObject) { return $null }
+    if ($InputObject -is [System.Collections.IDictionary]) {
+        $out = @{}
+        foreach ($key in $InputObject.Keys) { $out[$key] = ConvertTo-DcuHashtable $InputObject[$key] }
+        return $out
+    }
+    if (($InputObject -is [System.Management.Automation.PSCustomObject]) -or ($InputObject.PSObject -and $InputObject.PSObject.Properties.Count -gt 0 -and $InputObject -isnot [string] -and $InputObject -isnot [System.ValueType] -and $InputObject -isnot [System.Collections.IEnumerable])) {
+        $out = @{}
+        foreach ($p in $InputObject.PSObject.Properties) { $out[$p.Name] = ConvertTo-DcuHashtable $p.Value }
+        return $out
+    }
+    if (($InputObject -is [System.Collections.IEnumerable]) -and ($InputObject -isnot [string])) {
+        $arr = @()
+        foreach ($item in $InputObject) { $arr += ConvertTo-DcuHashtable $item }
+        return $arr
+    }
+    return $InputObject
+}
+
+function New-DcuState {
+    return @{
+        schemaVersion  = $script:DcuSchemaVersion
+        lastRunUtc     = $null
+        runId          = ''
+        mode           = ''
+        result         = 'Current'
+        reason         = $null
+        detail         = $null
+        exitCode       = 0
+        class          = $null
+        holdArmed      = $false
+        held           = @()
+        applied        = @()
+        staged         = @{ target = ''; attempts = 0; firstSeenUtc = $null }
+        installed      = @{ dcu = ''; appCode = ''; bios = '' }
+        power          = @{ onAc = $false; batteryPercent = $null; hasBattery = $false }
+        pendingReboot  = @()
+        biosPassword   = 'absent'
+        catalogDate    = ''
+        provenance     = @{
+            scriptVersion = $script:DcuScriptVersion
+            engineSha256  = ''
+            dcuVersion    = ''
+            policyVersion = $script:DcuPolicyVersion
+            runId         = ''
+        }
+        logPath        = ''
+    }
+}
+
+function Read-DcuState {
+    $raw = Read-DcuJsonFile -Path $script:DcuStatePath
+    if ($null -eq $raw) { return (New-DcuState) }
+    $found = $null
+    if ($raw.ContainsKey('schemaVersion')) { $found = $raw['schemaVersion'] }
+    if ($null -eq $found -or [int]$found -ne $script:DcuSchemaVersion) {
+        Write-DcuLog "state.json schema mismatch (found '$found', expected $($script:DcuSchemaVersion)); rewriting from defaults." -Level WARN
+        return (New-DcuState)
+    }
+    $state = New-DcuState
+    foreach ($key in $raw.Keys) { $state[$key] = $raw[$key] }
+    return $state
+}
+
+function Save-DcuState {
+    param([Parameter(Mandatory = $true)]$State)
+    $tmp = "$($script:DcuStatePath).tmp"
+    $json = ConvertTo-Json -InputObject $State -Depth 10
+    Set-Content -Path $tmp -Value $json -Encoding ASCII
+    Move-Item -Path $tmp -Destination $script:DcuStatePath -Force
+}
+
+function Save-DcuOutcome {
+    param(
+        [Parameter(Mandatory = $true)]$State,
+        [Parameter(Mandatory = $true)][string]$Result,
+        [string]$Reason = $null,
+        [string]$Detail = $null,
+        [int]$ExitCode = 0,
+        [string]$Class = $null,
+        [string]$Mode = ''
+    )
+    $State['runId']     = $script:DcuRunId
+    $State['mode']      = $Mode
+    $State['result']    = $Result
+    $State['reason']    = $Reason
+    $State['detail']    = $Detail
+    $State['exitCode']  = $ExitCode
+    $State['class']     = $Class
+    $State['logPath']   = $script:DcuLogPath
+    $State['lastRunUtc'] = ConvertTo-DcuUtcString (Get-Date)
+    $State['provenance']['runId'] = $script:DcuRunId
+    Save-DcuState -State $State
+    return $ExitCode
+}
+
+# ==============================================================================
+# DCU report parsing / classification
+# ==============================================================================
+function Get-DcuXmlValue {
+    param($Node, [string]$Name)
+    if ($null -eq $Node) { return '' }
+    foreach ($attr in @($Node.Attributes)) {
+        if ($null -ne $attr -and $attr.Name -ieq $Name) { return [string]$attr.Value }
+    }
+    foreach ($child in @($Node.ChildNodes)) {
+        if ($null -ne $child -and $child.NodeType -eq 'Element' -and $child.Name -ieq $Name) {
+            return ([string]$child.InnerText).Trim()
+        }
+    }
+    return ''
+}
+
+function Get-DcuPackageReport {
+    param([Parameter(Mandatory = $true)][string]$ReportDir)
+
+    $xmlPath = Join-Path $ReportDir 'DCUApplicableUpdates.xml'
+    if (-not (Test-Path -Path $xmlPath -PathType Leaf)) {
+        Write-DcuLog "Scan report XML not found: $xmlPath" -Level WARN
+        return @()
+    }
+    try {
+        $doc = New-Object System.Xml.XmlDocument
+        $doc.Load($xmlPath)
+    }
+    catch {
+        Write-DcuLog "Scan report unreadable: $($_.Exception.Message)" -Level ERROR
+        return @()
+    }
+
+    $nodes = @($doc.SelectNodes('//update'))
+    if ($nodes.Count -eq 0 -and $null -ne $doc.DocumentElement) {
+        $nodes = @($doc.DocumentElement.ChildNodes | Where-Object { $null -ne $_ -and $_.NodeType -eq 'Element' })
+    }
+
+    $packages = @()
+    foreach ($node in $nodes) {
+        $name = Get-DcuXmlValue $node 'name'
+        $type = Get-DcuXmlValue $node 'type'
+        if ($name -eq '' -and $type -eq '') { continue }
+        $type = $type.ToLowerInvariant()
+        $category = (Get-DcuXmlValue $node 'category').ToLowerInvariant()
+        if ($category -eq '') {
+            # DCU's catch-all. Treated as 'others' so a report without a
+            # category cannot silently escape the deny list; Ring 0 confirms
+            # the real attribute names (T-P8).
+            $category = 'others'
+        }
+        $packages += [pscustomobject]@{
+            Name     = $name
+            Version  = Get-DcuXmlValue $node 'version'
+            Class    = $type
+            Category = $category
+            Severity = (Get-DcuXmlValue $node 'urgency').ToLowerInvariant()
+            NodeName = [string]$node.Name
+        }
+    }
+    Write-DcuLog "Scan report: $($packages.Count) package(s) parsed."
+    return $packages
+}
+
+function Get-DcuPlan {
+    param([object[]]$Packages)
+    $firmware = @()
+    $drivers  = @()
+    $held     = @()
+    foreach ($p in $Packages) {
+        if ($null -eq $p) { continue }
+        $class = [string]$p.Class
+        $category = [string]$p.Category
+        if ($class -eq 'bios' -or $class -eq 'firmware') {
+            if (@($script:DcuDenyByClass['firmware']) -contains $category) { $held += $p } else { $firmware += $p }
+        }
+        elseif ($class -eq 'driver') {
+            if (@($script:DcuDenyByClass['driver']) -contains $category) { $held += $p } else { $drivers += $p }
+        }
+    }
+    return @{ Firmware = $firmware; Drivers = $drivers; Held = $held }
+}
+
+function Get-DcuAllowList {
+    param([object[]]$Packages)
+    $categories = @()
+    foreach ($p in $Packages) {
+        if ($null -eq $p) { continue }
+        $category = [string]$p.Category
+        if ($category -eq '') { $category = 'others' }
+        if ($categories -notcontains $category) { $categories += $category }
+    }
+    return $categories
+}
+
+function Get-DcuHeldSummary {
+    param([object[]]$Packages)
+    $out = @()
+    foreach ($p in $Packages) {
+        if ($null -eq $p) { continue }
+        $out += @{
+            name     = [string]$p.Name
+            category = [string]$p.Category
+            severity = [string]$p.Severity
+            version  = [string]$p.Version
+            firstSeenUtc = $null
+        }
+    }
+    return $out
+}
+
+# ==============================================================================
+# Engine invocation (child process; the engine stays the only BitLocker authority)
+# ==============================================================================
+function Invoke-DcuEngine {
+    param(
+        [string[]]$UpdateType = @(),
+        [string[]]$UpdateSeverity = @('critical', 'security'),
+        [string[]]$DeviceCategory = @(),
+        [string]$BiosPassword = '',
+        [switch]$SuspendOnly,
+        [switch]$ResumeOnly,
+        [string]$LogPath = ''
+    )
+
+    $engine = Join-Path $script:DcuScriptRoot 'dell-update.ps1'
+    if (-not (Test-Path -Path $engine -PathType Leaf)) {
+        Write-DcuLog "Engine missing next to wrapper: $engine" -Level ERROR
+        return 2
+    }
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (-not (Test-Path -Path $psExe -PathType Leaf)) { $psExe = 'powershell.exe' }
+    if ([string]::IsNullOrWhiteSpace($LogPath)) {
+        $LogPath = Join-Path $script:DcuLogRoot "engine-$($script:DcuRunStamp).log"
+    }
+
+    # -File cannot bind a CSV token to a [string[]] ValidateSet, so the engine
+    # is invoked through -Command with explicit array literals.
+    $parts = @("& '$engine'")
+    $display = @("& '$engine'")
+    if (-not $SuspendOnly -and -not $ResumeOnly) {
+        $parts   += '-NoRestart'
+        $display += '-NoRestart'
+        if (@($UpdateType).Count -gt 0) {
+            $token = "-UpdateType @('" + (@($UpdateType) -join "','") + "')"
+            $parts += $token; $display += $token
+        }
+        if (@($UpdateSeverity).Count -gt 0) {
+            $token = "-UpdateSeverity @('" + (@($UpdateSeverity) -join "','") + "')"
+            $parts += $token; $display += $token
+        }
+        if (@($DeviceCategory).Count -gt 0) {
+            $token = "-UpdateDeviceCategory @('" + (@($DeviceCategory) -join "','") + "')"
+            $parts += $token; $display += $token
+        }
+        if (-not [string]::IsNullOrEmpty($BiosPassword)) {
+            $escaped = $BiosPassword.Replace("'", "''")
+            $parts += "-BiosPassword '$escaped'"
+            $display += "-BiosPassword '<masked>'"
+        }
+    }
+    if ($SuspendOnly) { $parts += '-SuspendOnly'; $display += '-SuspendOnly' }
+    if ($ResumeOnly)  { $parts += '-ResumeOnly';  $display += '-ResumeOnly' }
+    $logToken = "-LogPath '$LogPath'"
+    $parts += $logToken
+    $display += $logToken
+
+    $command = $parts -join ' '
+    Write-DcuLog "Engine call: $psExe -NoProfile -ExecutionPolicy Bypass -Command $($display -join ' ')"
+    & $psExe -NoProfile -ExecutionPolicy Bypass -Command $command 2>$null | Out-Null
+    $code = $LASTEXITCODE
+    Write-DcuLog "Engine exit code: $code (engine log: $LogPath)"
+    return $code
+}
+
+function Find-DcuEngineMarker {
+    param(
+        [Parameter(Mandatory = $true)][string]$LogPath,
+        [Parameter(Mandatory = $true)][string[]]$Patterns
+    )
+    if (-not (Test-Path -Path $LogPath -PathType Leaf)) { return '' }
+    try { $text = Get-Content -Path $LogPath -Raw -ErrorAction SilentlyContinue } catch { return '' }
+    if ($null -eq $text) { return '' }
+    foreach ($p in $Patterns) {
+        if ($text -match $p) { return $p }
+    }
+    return ''
+}
+
+# ==============================================================================
+# Network helpers (inline reconnect primitive, Appendix A)
+# ==============================================================================
+function Test-DcuTcp {
+    param(
+        [Parameter(Mandatory = $true)][string]$Target,
+        [int]$Port = 443,
+        [int]$TimeoutMs = 3000
+    )
+    if ([string]::IsNullOrWhiteSpace($Target)) { return $false }
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $async = $client.BeginConnect($Target, $Port, $null, $null)
+        if (-not $async.AsyncWaitHandle.WaitOne($TimeoutMs, $false)) { return $false }
+        $client.EndConnect($async)
+        return $true
+    }
+    catch { return $false }
+    finally { try { $client.Close() } catch { } }
+}
+
+function Get-DcuWlanProfileName {
+    param([string]$Configured = '')
+    if (-not [string]::IsNullOrWhiteSpace($Configured)) { return $Configured }
+    $base = Join-Path $env:ProgramData 'Microsoft\Wlansvc\Profiles\Interfaces'
+    if (-not (Test-Path -Path $base -PathType Container)) { return $null }
+    $files = @(Get-ChildItem -Path $base -Recurse -Filter '*.xml' -ErrorAction SilentlyContinue)
+    if ($files.Count -eq 0) { return $null }
+    return [System.IO.Path]::GetFileNameWithoutExtension($files[0].Name)
+}
+
+function Set-DcuWlanAutoConnect {
+    param([string]$Profile)
+    if ([string]::IsNullOrWhiteSpace($Profile)) { return $false }
+    & netsh wlan set profileparameter "name=$Profile" connectionmode=auto 2>$null | Out-Null
+    $ok = ($LASTEXITCODE -eq 0)
+    if ($ok) { Write-DcuLog "WLAN profile '$Profile' set to connectionmode=auto." }
+    else { Write-DcuLog "netsh could not set connectionmode=auto on '$Profile' (exit $LASTEXITCODE)." -Level WARN }
+    return $ok
+}
+
+function Restart-DcuWlanService {
+    try {
+        Restart-Service -Name 'WlanSvc' -Force -ErrorAction Stop
+        Write-DcuLog "WlanSvc restarted (one restart per run)."
+        return $true
+    }
+    catch {
+        Write-DcuLog "WlanSvc restart failed: $($_.Exception.Message)" -Level WARN
+        return $false
+    }
+}

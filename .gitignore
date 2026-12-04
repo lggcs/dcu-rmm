@@ -1,0 +1,10 @@
+# Payload binaries ship out-of-band; never commit them.
+*.exe
+*.msi
+*.zip
+
+# Runtime artifacts if a bench run ever happens inside the repo.
+*.log
+state.json
+hold.json
+*.tmp
