@@ -25,13 +25,16 @@
            4    = CLI not launched with admin privilege
            6    = Another instance of UI/CLI already running
            7    = BIOS password validation error (not supplied or wrong)
-           106  = Invalid options detected (e.g. -biosPassword on /applyUpdates)
+           106  = Invalid options detected (an option not valid for the command,
+                  e.g. -biosPassword on /applyUpdates)
            107  = Invalid option value (e.g. -outputlog path is a reserved folder)
            500  = No updates found (treat as success, no reboot needed)
                   -- ALSO returned on network/catalog download errors;
                   -- the script inspects the output log to distinguish.
            502/503 = scan cancelled / network error during apply
            1002 = network error during apply
+           2501 = The encrypted password provided cannot be decoded (vault
+                  material corrupt or generated with a different key)
            3000-3005 = Dell Client Management Service not running/installed
       5) If a reboot is required (exit 1) and -NoRestart was not supplied,
          restarts the machine after a grace period. If -NoRestart is supplied
@@ -73,24 +76,29 @@
     password set. The script uses a two-step DCU CLI pattern: it first calls
     `dcu-cli.exe /configure -biosPassword="<pw>"` to register the password
     with DCU, then calls `dcu-cli.exe /applyUpdates` (which reads the
-    password from DCU's internal state). Passing -biosPassword directly
-    with /applyUpdates returns DCU exit 106 ("invalid options detected").
+    password from DCU's internal state). The plaintext form is /configure-only:
+    /applyUpdates answers exit 106 with "Unsupported option '-biosPassword' is
+    provided for the command '/applyUpdates'" (measured 2026-12-04, 5.7.2).
     The plaintext password is visible in the dcu-cli process command line
-    during the /configure call - use the encrypted form for air-gapped or
-    audited environments.
+    during the /configure call - use -EncryptionKey + -EncryptedPassword for
+    air-gapped or audited environments.
     NEVER hardcode this in the script file. Inject it from the RMM's
     credential store at runtime: powershell -File dell-update.ps1
     -BiosPassword $RmmSecret.
 
 .PARAMETER EncryptionKey
     Encryption key used to decrypt -EncryptedPassword (or the file referenced
-    by -EncryptedPasswordFile). Generate the encrypted pair once with:
+    by -EncryptedPasswordFile). Generate the pair once with:
         dcu-cli.exe /generateencryptedpassword -encryptionkey="<key>"
-            -password="<bios password>" -outputpath="<folder>"
-    DCU writes two files to <folder>: <random>.json containing the encrypted
-    password and <random>.bin containing the encryption key. Inject BOTH
-    values via the RMM credential store. Safer than -BiosPassword because
-    neither value reveals the BIOS password if leaked.
+            -password="<bios password>"
+    Omit -outputPath: 5.7.2 rejects every folder as a reserved folder (exit
+    107, measured), while with no -outputPath it prints
+    "Encrypted password: <blob>" to stdout at exit 0 - capture that one line.
+    The key itself must be at least six non-whitespace characters including an
+    uppercase letter, a lowercase letter and a digit. Safer than -BiosPassword
+    because neither value reveals the BIOS password if leaked, and this pair
+    is accepted by /applyUpdates in a single step, so no /configure command
+    line ever carries it.
 
 .PARAMETER EncryptedPassword
     The encrypted password string produced by
@@ -370,25 +378,29 @@ $dcuCliConfigureLog = Join-Path $LogDir "DCU-CLI-$dt-Configure.log"
 
 # Build the BIOS password argument. Three supported forms (Dell-documented):
 #   1. Plaintext:        -biosPassword="<pw>"               (least secure)
-#   2. Encrypted string: -encryptionkey="<key>" -encryptedpassword="<enc>"
-#   3. Encrypted file:   -encryptionkey="<key>" -encryptedpassword=<file path>
+#   2. Encrypted string: -encryptionKey="<key>" -encryptedPassword="<blob>"
+#   3. Encrypted file:   -encryptionKey="<key>" -encryptedPasswordFile="<path>"
 # We accept any one of these via parameters; the RMM injects whichever it has.
-# The secret material is NEVER written to the script log - the log line below
-# uses a masked placeholder.
 #
-# IMPORTANT: -biosPassword / -encryptedpassword are options on /configure, NOT
-# on /applyUpdates. DCU CLI returns exit 106 ("invalid options detected") if
-# you pass them with /applyUpdates. The correct pattern is a two-step
-# invocation: /configure first to register the password with DCU, then
-# /applyUpdates (which reads the password from DCU's internal state).
-$pwArg = $null
+# The channels are NOT interchangeable (measured 2026-12-04, dcu-cli 5.7.2):
+#   * Plaintext goes to /configure only. /applyUpdates answers 106
+#     "Unsupported option '-biosPassword' is provided for the command
+#     '/applyUpdates'." So plaintext keeps the two-step pattern: /configure
+#     registers it with DCU, then /applyUpdates uses DCU's stored value.
+#   * The encrypted pair goes to /applyUpdates only. /configure answers the
+#     same 106 for '-encryptionKey'. So the pair is one step, and no
+#     /configure command line ever carries key or ciphertext.
+# The pair is decoded before the scan: a corrupt or mismatched blob exits 2501
+# without touching the catalog, so it fails fast rather than mid-flash.
+$configureArg = $null   # /configure: plaintext BIOS password
+$applyExtra   = $null   # /applyUpdates: encrypted key + ciphertext
 $pwMode = 'none'
 if ($BiosPassword) {
-    $pwArg  = "-biosPassword=`"$BiosPassword`""
+    $configureArg = "-biosPassword=`"$BiosPassword`""
     $pwMode = 'plaintext'
 }
 elseif ($EncryptionKey -and $EncryptedPassword) {
-    $pwArg  = "-encryptionkey=`"$EncryptionKey`" -encryptedpassword=`"$EncryptedPassword`""
+    $applyExtra = "-encryptionKey=`"$EncryptionKey`" -encryptedPassword=`"$EncryptedPassword`""
     $pwMode = 'encrypted-string'
 }
 elseif ($EncryptionKey -and $EncryptedPasswordFile) {
@@ -397,7 +409,7 @@ elseif ($EncryptionKey -and $EncryptedPasswordFile) {
         Resume-AllBitLocker
         Exit 1
     }
-    $pwArg  = "-encryptionkey=`"$EncryptionKey`" -encryptedpassword=`"$EncryptedPasswordFile`""
+    $applyExtra = "-encryptionKey=`"$EncryptionKey`" -encryptedPasswordFile=`"$EncryptedPasswordFile`""
     $pwMode = 'encrypted-file'
 }
 elseif ($EncryptionKey -or $EncryptedPassword -or $EncryptedPasswordFile) {
@@ -408,21 +420,16 @@ elseif ($EncryptionKey -or $EncryptedPassword -or $EncryptedPasswordFile) {
     Exit 1
 }
 
-# Step 1 (only when a password is supplied): /configure -biosPassword=...
+# Step 1 (plaintext only): /configure -biosPassword=...
 # DCU stores the password internally so the subsequent /applyUpdates can use
 # it without re-supplying. This is REQUIRED for hosts with a BIOS admin
 # password set; without it, /applyUpdates returns exit 7 ("password validation
-# error").
-if ($pwArg) {
-    $configureArgList = "/configure $pwArg -outputlog=`"$dcuCliConfigureLog`""
-    $pwLog = switch ($pwMode) {
-        'plaintext'        { 'BIOS password supplied (plaintext)' }
-        'encrypted-string' { 'BIOS password supplied (encrypted string)' }
-        'encrypted-file'   { "BIOS password supplied (encrypted file: $EncryptedPasswordFile)" }
-        default            { 'unknown password mode' }
-    }
-    Write-Log "Stage 2a: dcu-cli.exe /configure <password-arg-masked> -outputlog=`"$dcuCliConfigureLog`""
-    Write-Log "Password mode: $pwLog"
+# error"). The encrypted pair does not pass through here: /configure rejects
+# -encryptionKey with 106 (measured 2026-12-04).
+if ($configureArg) {
+    $configureArgList = "/configure $configureArg -outputlog=`"$dcuCliConfigureLog`""
+    Write-Log "Stage 2a: dcu-cli.exe /configure <biosPassword masked> -outputlog=`"$dcuCliConfigureLog`""
+    Write-Log "Password mode: plaintext (registered with DCU)"
 
     # Redirect stdout to a temp file because dcu-cli.exe /configure prints
     # the BIOS password value in cleartext to stdout (e.g. "'biosPassword'
@@ -471,11 +478,21 @@ else {
     Write-Log "No -UpdateDeviceCategory supplied: DCU will apply every category its type/severity filters select." -Level WARN
 }
 
+# The encrypted pair rides here: /applyUpdates is its only home. Only the key
+# and the ciphertext appear in this process's command line - never the BIOS
+# password itself.
+if ($applyExtra) {
+    $argList += " $applyExtra"
+}
 $argList += " -outputlog=`"$dcuCliLog`""
 
-# Log the invocation. No secret material in $argList at this point, so it is
-# safe to log verbatim.
-Write-Log "Stage 2b: dcu-cli.exe $argList"
+# Not safe to log verbatim once the pair is attached: key + ciphertext
+# together are as good as the password.
+$logArgList = $argList
+if ($applyExtra) {
+    $logArgList = $argList.Replace($applyExtra, '-encryptionKey="<masked>" -encryptedPassword<masked>')
+}
+Write-Log "Stage 2b: dcu-cli.exe $logArgList"
 
 $exitCode = $null
 try {
@@ -568,6 +585,15 @@ switch ($exitCode) {
         Resume-AllBitLocker
         Exit 1
     }
+    2501 {
+        # Measured 2026-12-04 on 5.7.2: dcu-cli decodes the encrypted pair
+        # before it touches the catalog, so this fires before any scan or
+        # download work - the vault material is corrupt, was generated with a
+        # different key, or has expired. Nothing was staged.
+        Write-Log "DCU CLI: The encrypted password provided cannot be decoded (exit 2501). Regenerate the pair from the same key and BIOS password. See $dcuCliLog" -Level ERROR
+        Resume-AllBitLocker
+        Exit 1
+    }
     { @(3000,3001,3002,3003,3004,3005) -contains $_ } {
         Write-Log "DCU CLI: Dell Client Management Service issue (exit $exitCode). See $dcuCliLog" -Level ERROR
         Resume-AllBitLocker
@@ -586,11 +612,12 @@ switch ($exitCode) {
     }
     106 {
         # Dell: "While evaluating the command line parameters, invalid options
-        # were detected." Previously fired when -biosPassword was passed with
-        # /applyUpdates (that option is /configure-only). The script now uses
-        # a /configure step before /applyUpdates, so this should not recur,
-        # but if a user-supplied option causes it, surface the cause.
-        Write-Log "DCU CLI: Invalid options detected (exit 106). dcu-cli rejected an option on /applyUpdates. If you supplied -BiosPassword/-EncryptedPassword, the script should have routed them through /configure; check $dcuCliLog and $dcuCliConfigureLog." -Level ERROR
+        # were detected." Measured 2026-12-04 on 5.7.2, dcu-cli names the
+        # offender: "Unsupported option '-biosPassword' is provided for the
+        # command '/applyUpdates'." The script now routes plaintext to
+        # /configure and the encrypted pair to /applyUpdates, so this should
+        # not recur; if it does, a caller-supplied option is the cause.
+        Write-Log "DCU CLI: Invalid options detected (exit 106). dcu-cli named the offending option in $dcuCliLog." -Level ERROR
         Resume-AllBitLocker
         Exit 1
     }
