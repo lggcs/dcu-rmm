@@ -75,6 +75,18 @@ if (-not (Test-Path -Path $invokePath -PathType Leaf)) {
 $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 if (-not (Test-Path -Path $psExe -PathType Leaf)) { $psExe = 'powershell.exe' }
 
+# The tasks start under Task Scheduler, not under the process running this
+# installer, so a Ninja script variable is gone by the time the worker reads it.
+# Persist the scheduling knobs machine-wide or every device runs on the default.
+foreach ($name in @('dcuWindowStart', 'dcuWindowEnd')) {
+    $value = [Environment]::GetEnvironmentVariable($name)
+    if (-not [string]::IsNullOrWhiteSpace($value)) {
+        $value = $value.Trim()
+        [Environment]::SetEnvironmentVariable($name, $value, 'Machine')
+        Write-Host "Persisted $name=$value (machine scope)"
+    }
+}
+
 # --- Settings shared by both tasks --------------------------------------------
 $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `

@@ -120,7 +120,7 @@ function Get-DcuSetting {
 
 function Get-DcuConfig {
     return @{
-        WindowStart       = Get-DcuSetting -Name 'dcuWindowStart'       -Default '20:00'
+        WindowStart       = Get-DcuSetting -Name 'dcuWindowStart'       -Default '19:00'
         WindowEnd         = Get-DcuSetting -Name 'dcuWindowEnd'         -Default '05:59'
         BiosMinBattery    = [int](Get-DcuSetting -Name 'dcuBiosMinBattery'   -Default '30')
         DriverMinBattery  = [int](Get-DcuSetting -Name 'dcuDriverMinBattery' -Default '20')
@@ -153,7 +153,7 @@ function ConvertFrom-DcuUtcString {
 }
 
 function Test-DcuWindow {
-    param([string]$Start = '20:00', [string]$End = '05:59')
+    param([string]$Start = '19:00', [string]$End = '05:59')
     try {
         $from = [TimeSpan]::Parse($Start, [Globalization.CultureInfo]::InvariantCulture)
         $to   = [TimeSpan]::Parse($End,   [Globalization.CultureInfo]::InvariantCulture)
@@ -169,7 +169,7 @@ function Test-DcuWindow {
 }
 
 function Get-DcuWindowRemainingMinutes {
-    param([string]$Start = '20:00', [string]$End = '05:59')
+    param([string]$Start = '19:00', [string]$End = '05:59')
     try {
         $to = [datetime]::ParseExact($End.Trim(), 'HH:mm', [System.Globalization.CultureInfo]::InvariantCulture)
     }

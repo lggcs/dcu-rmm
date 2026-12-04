@@ -82,10 +82,13 @@ host itself, inside the window; a restart refused twice records
 ## Configuration
 
 NinjaOne script variables arrive as environment variables. All are optional.
+`dcuWindowStart` and `dcuWindowEnd` are additionally written to machine scope by
+`Register-DcuTasks.ps1`, because the scheduled worker starts without the
+installing process's environment.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `dcuWindowStart` | `20:00` | Local-time window open (overnight windows supported) |
+| `dcuWindowStart` | `19:00` | Local-time window open (overnight windows supported) |
 | `dcuWindowEnd` | `05:59` | Window close |
 | `dcuBiosMinBattery` | `30` | Firmware floor when a battery exists |
 | `dcuDriverMinBattery` | `20` | Driver floor |
