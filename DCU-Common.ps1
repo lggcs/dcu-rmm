@@ -812,7 +812,10 @@ function Invoke-DcuEngine {
     $parts += $logToken
     $display += $logToken
 
-    $command = $parts -join ' '
+    # -Command does not carry a script's exit code out: a script that calls
+    # `exit 3010` makes the powershell.exe process exit 1, so the wrapper read
+    # a staged flash as an engine error. Re-raise the code at the top level.
+    $command = ($parts -join ' ') + '; exit $LASTEXITCODE'
     Write-DcuLog "Engine call: $psExe -NoProfile -ExecutionPolicy Bypass -Command $($display -join ' ')"
     & $psExe -NoProfile -ExecutionPolicy Bypass -Command $command 2>$null | Out-Null
     $code = $LASTEXITCODE
