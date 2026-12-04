@@ -168,6 +168,21 @@ function Test-DcuWindow {
     return ($now -ge $from -or $now -le $to)
 }
 
+function Get-DcuWindowRemainingMinutes {
+    param([string]$Start = '20:00', [string]$End = '05:59')
+    try {
+        $to = [datetime]::ParseExact($End.Trim(), 'HH:mm', [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+    catch {
+        # An unparseable window must not block work the window gate already allowed.
+        return 1440
+    }
+    $now = Get-Date
+    $close = $now.Date.AddHours($to.Hour).AddMinutes($to.Minute)
+    if ($close -le $now) { $close = $close.AddDays(1) }
+    return [int][math]::Floor(($close - $now).TotalMinutes)
+}
+
 # ==============================================================================
 # Probes
 # ==============================================================================
@@ -269,6 +284,36 @@ function Get-DcuBitLockerState {
     }
     catch { }
     return 'Unknown'
+}
+
+# A flash reboot is only safe when the volume can unlock itself. BitLocker On
+# with no TPM protector means the next boot asks for the recovery key, which on
+# a remote host is a site visit.
+function Get-DcuBitLockerFlashBlock {
+    param([string]$BitLockerState)
+    if ($BitLockerState -ne 'On') { return '' }
+    try {
+        $vol = Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction Stop
+        foreach ($kp in @(Get-PropertySafe $vol 'KeyProtector')) {
+            $type = [string](Get-PropertySafe $kp 'KeyProtectorType')
+            if ($type -like 'Tpm*') { return '' }
+        }
+        return 'BitLockerNoTpm'
+    }
+    catch { return 'BitLockerUnknown' }
+}
+
+function Request-DcuRestart {
+    $exe = Join-Path $env:SystemRoot 'System32\shutdown.exe'
+    & $exe /r /t 0 /f /d p:2:4 /c 'DellFleet: restarting to flash a staged BIOS update' 2>$null | Out-Null
+    $code = $LASTEXITCODE
+    if ($code -eq 0) {
+        Write-DcuLog 'Restart issued (shutdown /r /t 0 /f) for the staged flash.' -Level SUCCESS
+    }
+    else {
+        Write-DcuLog "Restart request failed: shutdown exit $code." -Level ERROR
+    }
+    return ($code -eq 0)
 }
 
 function Get-DcuNetworkKind {

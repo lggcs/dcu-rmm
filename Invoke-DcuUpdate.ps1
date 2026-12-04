@@ -348,6 +348,35 @@ function Invoke-DcuFirmwareRun {
         if ($cliCategories -notcontains $c) { $passCategory = $false }
     }
 
+    # The flash chain is bounded at two attempts. A third stage is a ticket, not
+    # another flash.
+    $prior = 0
+    if ([string]$State['staged']['target'] -ne '') { $prior = [int]$State['staged']['attempts'] }
+    if ($prior -ge 2) {
+        return (Save-DcuOutcome -State $State -Result 'Failed' -Reason 'FlashNotLanded' -Detail 'two flash attempts did not change SMBIOS' -ExitCode 1 -Class 'firmware' -Mode 'Worker')
+    }
+
+    # Staging is the irreversible act: once the DUP has run, any boot flashes
+    # the capsule. So every precondition for the restart we are about to issue
+    # is proven first, and a host is never left staged-but-unflashed.
+    $powerNow = Get-DcuPowerState
+    if (-not $powerNow['OnAc']) {
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'NoAC' -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+    }
+    $pendingNow = @(Get-DcuPendingReboot)
+    if ($pendingNow.Count -gt 0) {
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'RebootPending' -Detail ($pendingNow -join ',') -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+    }
+    $blBlock = Get-DcuBitLockerFlashBlock -BitLockerState (Get-DcuBitLockerState)
+    if ($blBlock -ne '') {
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason $blBlock -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+    }
+    $remaining = Get-DcuWindowRemainingMinutes -Start $Config['WindowStart'] -End $Config['WindowEnd']
+    if ($remaining -lt 10) {
+        Write-DcuLog "Only $remaining min left in the window; a stage now would flash past the close." -Level WARN
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'WindowHeadroom' -Detail "$remaining min left" -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+    }
+
     # Hold gate: prove the persistent hold BEFORE the flash is staged. A hold
     # that cannot be proven is not a hold, and a staged flash without one can
     # sleep before the reboot and never land.
@@ -359,8 +388,8 @@ function Invoke-DcuFirmwareRun {
     Enter-DcuProcessHold
     $engineLog = Join-Path $script:DcuLogRoot "engine-$($script:DcuRunStamp)-firmware.log"
     try {
-        $powerNow = Get-DcuPowerState
-        if (-not $powerNow['OnAc']) {
+        $powerAfterHold = Get-DcuPowerState
+        if (-not $powerAfterHold['OnAc']) {
             Write-DcuLog "AC vanished between the gate and the engine call; aborting before invoke." -Level ERROR
             $null = Restore-DcuHold
             $State['holdArmed'] = $false
@@ -378,20 +407,43 @@ function Invoke-DcuFirmwareRun {
         Exit-DcuProcessHold
     }
 
-    if ($code -eq 3010) {
+    # A staged flash must never be recorded as a failure: state=Failed hides a
+    # live capsule that the next boot would flash unobserved. The engine's own
+    # log is the second proof of what happened.
+    $stagedMarker = Find-DcuEngineMarker -LogPath $engineLog -Patterns @('Updates staged', 'Exit 3010')
+    if ($code -eq 3010 -or $stagedMarker -ne '') {
+        if ($code -ne 3010) {
+            Write-DcuLog "Engine returned $code but its log proves the update was staged; recording Staged." -Level WARN
+        }
         $target = ''
         foreach ($p in $Packages) {
             if ([string]$p.Class -eq 'bios') { $target = [string]$p.Version; break }
         }
         if ($target -eq '') { $target = Get-DcuSmbiosVersion }
+        $firstSeen = [string]$State['staged']['firstSeenUtc']
+        if ($firstSeen -eq '') { $firstSeen = ConvertTo-DcuUtcString (Get-Date) }
         $State['staged'] = @{
-            target       = $target
-            attempts     = 1
-            firstSeenUtc = ConvertTo-DcuUtcString (Get-Date)
+            target            = $target
+            attempts          = $prior + 1
+            firstSeenUtc      = $firstSeen
+            rebootRequestedUtc = ConvertTo-DcuUtcString (Get-Date)
         }
         $State['applied'] = @($Packages | ForEach-Object { [string]$_.Name })
-        Write-DcuLog "Firmware staged (target $target); reboot is RMM-owned, hold kept." -Level SUCCESS
-        return (Save-DcuOutcome -State $State -Result 'Staged' -ExitCode 3010 -Class 'firmware' -Mode 'Worker')
+        # Persist Staged BEFORE the restart: shutdown /t 0 can kill this process
+        # immediately, and Verify at the next boot only acts on result=Staged.
+        $null = Save-DcuOutcome -State $State -Result 'Staged' -Detail ("attempt {0}" -f ($prior + 1)) -ExitCode 3010 -Class 'firmware' -Mode 'Worker'
+        Write-DcuLog "Firmware staged (target $target, attempt $($prior + 1)); restarting now to flash inside the window." -Level SUCCESS
+        if (Request-DcuRestart) {
+            # Reboot authority for the staged flash belongs to this run: a
+            # capsule that waits for a human is a flash at an arbitrary boot.
+            return 3010
+        }
+        Write-DcuLog "CAPSULE STAGED BUT RESTART REFUSED: any boot now flashes. Retrying once." -Level ERROR
+        Start-Sleep -Seconds 5
+        if (Request-DcuRestart) {
+            return (Save-DcuOutcome -State $State -Result 'Staged' -Detail 'restart issued on retry' -ExitCode 3010 -Class 'firmware' -Mode 'Worker')
+        }
+        return (Save-DcuOutcome -State $State -Result 'Failed' -Reason 'RebootFailed' -Detail 'capsule staged; both restart attempts refused' -ExitCode 1 -Class 'firmware' -Mode 'Worker')
     }
 
     if ($code -eq 0) {
@@ -522,18 +574,22 @@ function Invoke-Verify {
         Write-DcuLog "Verify: SMBIOS $current does not match target $target (attempts $attempts)." -Level ERROR
 
         if ($attempts -lt 2) {
-            # One more boot, with protection suspended again for the reboot.
-            $resuspendLog = Join-Path $script:DcuLogRoot "engine-$($script:DcuRunStamp)-resuspend.log"
-            $null = Invoke-DcuEngine -SuspendOnly -LogPath $resuspendLog
-            $state['staged']['attempts'] = 2
-            $state['holdArmed'] = (Test-DcuHoldActive)
-            Write-DcuLog "Verify: re-suspended protection; exactly one more RMM reboot is allowed." -Level WARN
-            return (Save-DcuOutcome -State $state -Result 'Staged' -Reason 'FlashNotLanded' -Detail "attempt 1 did not change SMBIOS" -ExitCode 3010 -Mode 'Verify')
+            # The boot consumed the capsule, so attempt 2 is a fresh stage - and
+            # a stage only happens inside the window with this script owning the
+            # restart. Re-seal protection now instead of leaving it suspended
+            # across a business day, and let the next in-window run re-stage.
+            $resumeLog = Join-Path $script:DcuLogRoot "engine-$($script:DcuRunStamp)-resume.log"
+            $null = Invoke-DcuEngine -ResumeOnly -LogPath $resumeLog
+            $null = Restore-DcuHold
+            $state['holdArmed'] = $false
+            Write-DcuLog "Verify: attempt 1 did not land; protection re-sealed, second stage deferred to the next in-window run." -Level WARN
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'FlashNotLanded' -Detail 'attempt 1 did not change SMBIOS; second stage pending' -ExitCode 6 -Mode 'Verify')
         }
 
         # Chain exhausted. Resume protection, never retry the flash.
         $resumeLog = Join-Path $script:DcuLogRoot "engine-$($script:DcuRunStamp)-resume.log"
         $null = Invoke-DcuEngine -ResumeOnly -LogPath $resumeLog
+        $null = Restore-DcuHold
         $state['holdArmed'] = $false
         $state['staged'] = @{ target = ''; attempts = 0; firstSeenUtc = $null }
         return (Save-DcuOutcome -State $state -Result 'Failed' -Reason 'FlashNotLanded' -Detail "SMBIOS $current, target $target, 2 attempts" -ExitCode 1 -Mode 'Verify')
