@@ -164,6 +164,24 @@ shipping this build:
 - **T-P19** crash ordering: kill after arming before `Staged`; next run restores
   the hold, logs the orphan, and does not flash.
 
+## Bench findings (2026-12-04, DESKTOP-JCV2S6D / Latitude E7470)
+
+Measured on the host, not assumed:
+
+- dcu-cli maps catalog `urgency=Urgent` onto `-updateSeverity=critical`. A scan
+  filtered with `critical` returned exactly the one Urgent package; the same
+  scan with `security` matched nothing and returned 500 with no report file.
+- With the default `critical,security`, this catalog selects no drivers at all
+  (touchpad, DPTF and ME are all Recommended). The run ends `Current` with
+  `applied: []` and `detail: no package matched the severity filter`. Widen
+  `dcuUpdateSeverity` per tenant if Recommended driver fixes are wanted.
+- The only Urgent package on this host is a type=Application security advisory
+  (DSA-2021-088). The type filter excludes it by design, so DSA coverage is a
+  policy decision separate from this worker.
+- A severity-filtered scan that matches nothing writes no report file, so 500
+  there is indistinguishable from a network failure. The Worker scans
+  unfiltered; only the engine's log-sniffed 500 path depends on the marker.
+
 ## Known limits
 
 - Not parsed or linted: no PowerShell engine on the authoring host.
