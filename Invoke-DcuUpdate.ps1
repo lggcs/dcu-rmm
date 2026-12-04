@@ -293,7 +293,7 @@ function Invoke-Worker {
         if ($driverSeverity.Count -eq 0) { $driverSeverity = @('critical', 'security') }
 
         if ($firmware.Count -gt 0 -and $biosReady) {
-            return (Invoke-DcuFirmwareRun -State $state -Packages $firmware -Severity $severity -Config $config)
+            return (Invoke-DcuFirmwareRun -State $state -Packages $firmware -Severity $severity -Config $config -Held $held)
         }
         if ($drivers.Count -gt 0) {
             return (Invoke-DcuDriverRun -State $state -Packages $drivers -Severity $driverSeverity -Config $config -BatteryPercent $batteryPct -HasBattery $hasBattery)
@@ -314,11 +314,31 @@ function Invoke-Worker {
 }
 
 function Invoke-DcuFirmwareRun {
-    param($State, [object[]]$Packages, [string[]]$Severity, $Config)
+    param($State, [object[]]$Packages, [string[]]$Severity, $Config, [object[]]$Held = @())
 
     $allow = @(Get-DcuAllowList -Packages $Packages)
     if ($allow.Count -eq 0) {
         return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'HeldByPolicy' -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+    }
+
+    # dcu-cli's -updateDeviceCategory vocabulary is (audio,video,network,storage,
+    # input,chipset,others). Report categories such as BIOS and Firmware are not
+    # valid there (exit 107), so those runs are selected by -updateType alone and
+    # the category flag is omitted. Omission also removes the ability to exclude
+    # a denied firmware category, so a held firmware package defers the class
+    # rather than being swept in by the type filter.
+    $heldFirmware = @($Held | Where-Object {
+            $null -ne $_ -and (([string]$_.Class -eq 'bios') -or ([string]$_.Class -eq 'firmware'))
+        })
+    if ($heldFirmware.Count -gt 0) {
+        $names = (@($heldFirmware | ForEach-Object { [string]$_.Name }) -join '; ')
+        Write-DcuLog "Held firmware cannot be excluded by dcu-cli; deferring the firmware class: $names" -Level WARN
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'HeldByPolicy' -Detail $names -ExitCode 6 -Class 'firmware' -Mode 'Worker')
+    }
+    $cliCategories = @('audio', 'video', 'network', 'storage', 'input', 'chipset', 'others')
+    $passCategory = $true
+    foreach ($c in $allow) {
+        if ($cliCategories -notcontains $c) { $passCategory = $false }
     }
 
     # Hold gate: prove the persistent hold BEFORE the flash is staged. A hold
@@ -339,7 +359,13 @@ function Invoke-DcuFirmwareRun {
             $State['holdArmed'] = $false
             return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'NoAC' -Detail 'AC lost after gate' -ExitCode 6 -Class 'firmware' -Mode 'Worker')
         }
-        $code = Invoke-DcuEngine -UpdateType @('bios', 'firmware') -UpdateSeverity $Severity -DeviceCategory $allow -BiosPassword $Config['BiosPassword'] -LogPath $engineLog
+        if ($passCategory) {
+            $code = Invoke-DcuEngine -UpdateType @('bios', 'firmware') -UpdateSeverity $Severity -DeviceCategory $allow -BiosPassword $Config['BiosPassword'] -LogPath $engineLog
+        }
+        else {
+            Write-DcuLog "Category filter omitted: ($($allow -join ',')) is not a dcu-cli -updateDeviceCategory value." -Level WARN
+            $code = Invoke-DcuEngine -UpdateType @('bios', 'firmware') -UpdateSeverity $Severity -BiosPassword $Config['BiosPassword'] -LogPath $engineLog
+        }
     }
     finally {
         Exit-DcuProcessHold
