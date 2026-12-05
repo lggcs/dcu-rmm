@@ -129,6 +129,22 @@ $repeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -Repetitio
 try { $repeat.RandomDelay = 'PT30M' } catch { Write-Host 'Could not set RandomDelay; repeating trigger stays exact.' }
 $runTriggers += $repeat
 
+# A daily trigger at the window start (locked 2026-12-05): the 4-hourly tick
+# alone can start up to ~4.5 h after the window opens, and on a host kept awake
+# by the campaign baseline that is the difference between flashing tonight and
+# tomorrow night. Reads the same dcuWindowStart the persistence block above
+# wrote to Machine scope, so a tenant window set at install time lands here too.
+$windowStartValue = [Environment]::GetEnvironmentVariable('dcuWindowStart')
+if ([string]::IsNullOrWhiteSpace($windowStartValue)) { $windowStartValue = '19:00' }
+try {
+    $startSpan = [TimeSpan]::Parse($windowStartValue.Trim(), [Globalization.CultureInfo]::InvariantCulture)
+    $runTriggers += New-ScheduledTaskTrigger -Daily -At ((Get-Date).Date.Add($startSpan))
+    Write-Host "DellFleet-Run also fires daily at $windowStartValue (window open)."
+}
+catch {
+    Write-Host "Could not parse dcuWindowStart '$windowStartValue'; no daily window-open trigger added."
+}
+
 Register-ScheduledTask -TaskName $runTaskName -Action $runAction -Trigger $runTriggers `
     -Settings $settings -Principal $principal -Force | Out-Null
 Write-Host "Registered $runTaskName"
