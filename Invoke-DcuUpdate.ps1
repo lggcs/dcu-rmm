@@ -522,7 +522,7 @@ function Invoke-DcuFirmwareRun {
         $null = Restore-DcuHold
         $State['holdArmed'] = $false
         Write-DcuLog "DCU aborted the install while the machine was in use; nothing was installed." -Level WARN
-        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'UserActive' -Class 'firmware' -Mode 'Worker')
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'ActivityInterrupt' -Class 'firmware' -Mode 'Worker')
     }
 
     if ($code -eq 0) {
@@ -618,7 +618,7 @@ function Invoke-DcuDriverRun {
     # marker. Either way nothing was installed, so the run defers.
     if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('interrupted by DCU user-activity monitoring')) -ne '') {
         Write-DcuLog "DCU aborted the install while the machine was in use; nothing was installed." -Level WARN
-        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'UserActive' -Class 'driver' -Mode 'Worker')
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'ActivityInterrupt' -Class 'driver' -Mode 'Worker')
     }
 
     if ($code -eq 0 -or $code -eq 3010) {
@@ -993,7 +993,7 @@ function Invoke-AppSec {
         # application install and still leave dcu-cli at exit 0.
         if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('interrupted by DCU user-activity monitoring')) -ne '') {
             Write-DcuLog "DCU aborted the install while the machine was in use; nothing was installed." -Level WARN
-            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'UserActive' -Class 'application' -Mode 'AppSec')
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'ActivityInterrupt' -Class 'application' -Mode 'AppSec')
         }
 
         if ($code -eq 0 -or $code -eq 3010) {
