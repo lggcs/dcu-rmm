@@ -528,6 +528,21 @@ function Invoke-DcuFirmwareRun {
         return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'NoAC' -Detail "engine exit $code, AC lost" -Class 'firmware' -Mode 'Worker')
     }
 
+    # dell-update.ps1 marks a refused BIOS apply explicitly, because dcu-cli
+    # reports it as exit 1 "failed to install", not 7 (measured 2026-12-05 on
+    # 5.7.2, BIOS 1.0.15, admin password set, no credential). The marker is
+    # what carries the no-credential / rejected distinction.
+    if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('BIOS password missing')) -ne '') {
+        $State['biosPassword'] = 'absent'
+        Write-DcuLog "The update did not install: BIOS password required but no credential provisioned." -Level WARN
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'NeedsBiosPassword' -Class 'firmware' -Mode 'Worker')
+    }
+    if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('BIOS password rejected')) -ne '') {
+        $State['biosPassword'] = 'rejected'
+        Write-DcuLog "The update did not install with the provisioned credential ($($cred.Mode))." -Level ERROR
+        return (Save-DcuOutcome -State $State -Result 'Failed' -Reason 'BiosPasswordRejected' -ExitCode 1 -Class 'firmware' -Mode 'Worker')
+    }
+
     if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('exit 7')) -ne '') {
         if ($cred.Mode -eq 'none') {
             $State['biosPassword'] = 'absent'

@@ -200,6 +200,20 @@ function Write-Log {
     }
 }
 
+# A refused BIOS flash is not reliably signalled by the exit code: the same
+# refusal returned 1 at 10:03 and 0 at 10:10 on 2026-12-05 (5.7.2, BIOS 1.0.15,
+# admin password set, no credential). dcu-cli does name the cause in its output
+# log, so that line is checked before the exit-code table can call it a success.
+# Returns $true when the log contains the pattern.
+function Test-DcuCliText {
+    param([string]$Path, [string]$Pattern)
+    if (-not $Path) { return $false }
+    if (-not (Test-Path -Path $Path -PathType Leaf)) { return $false }
+    $text = Get-Content -Path $Path -Raw -ErrorAction SilentlyContinue
+    if (-not $text) { return $false }
+    return ($text -match $Pattern)
+}
+
 # ==============================================================================
 # Pre-flight
 # ==============================================================================
@@ -505,6 +519,22 @@ try {
 }
 
 Write-Log "dcu-cli.exe ExitCode: $exitCode"
+
+# dcu-cli's own line names the refusal, and it is the only dependable signal:
+# the same refusal returned 1 at 10:03 and 0 at 10:10 on 2026-12-05. Left to
+# the exit table, exit 1 would reboot needlessly and exit 0 would be recorded
+# as success while the BIOS stayed stale. Nothing is staged in this case, so
+# protection is resumed and the run fails.
+if (Test-DcuCliText $dcuCliLog 'incorrect BIOS Password') {
+    if ($pwMode -eq 'none') {
+        Write-Log "BIOS password missing: the update did not install and no credential was supplied." -Level ERROR
+    }
+    else {
+        Write-Log "BIOS password rejected: the update did not install with the supplied credential ($pwMode)." -Level ERROR
+    }
+    Resume-AllBitLocker
+    Exit 1
+}
 
 # Translate the exit code per Dell's documented dcu-cli table.
 switch ($exitCode) {
