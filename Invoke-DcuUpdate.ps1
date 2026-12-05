@@ -20,7 +20,9 @@
                     -updateType application -updateDeviceCategory security.
       Provision     Agent-launched: read the BIOS password from the Ninja
                     secure field, generate the encrypted pair and cache it for
-                    the task-spawned Worker. -Clear removes the cache.
+                    the task-spawned Worker. -Clear removes the cache;
+                    -ArmCampaign forces the campaign baseline and WU pause on
+                    regardless of state.
 
     Exit codes: 0 current or deferred, 1 failed, 2 DCU missing, 3010 staged.
 
@@ -41,6 +43,10 @@ param(
 
     # Provision only: remove the stored credential instead of writing it.
     [switch]$Clear,
+
+    # Provision only: force the campaign stay-awake baseline and WU pause on
+    # regardless of state (the operator's "start a campaign now" verb).
+    [switch]$ArmCampaign,
 
     [string]$Root = ''
 )
@@ -147,6 +153,8 @@ function Invoke-Preflight {
         holdActive    = $inv['HoldActive']
         credentialSet = $inv['CredentialSet']
         credentialMode = $inv['CredentialMode']
+        campaignPowerActive = (Test-DcuCampaignPowerActive)
+        wuPauseActive  = (Test-DcuWuPauseActive)
         windowInside  = $inv['WindowInside']
         window        = "$($config['WindowStart'])-$($config['WindowEnd'])"
         policy        = @{
@@ -269,6 +277,11 @@ function Invoke-Worker {
         }
 
         if (-not (Test-DcuWindow -Start $config['WindowStart'] -End $config['WindowEnd'])) {
+            # The daytime triggers still arm the campaign (locked 2026-12-05): a
+            # host that owes firmware - or has never been scanned - keeps the
+            # stay-awake baseline through the evening, so the window-open
+            # trigger finds it on. Converged hosts stay released.
+            $null = Enter-DcuCampaign -State $state -Config $config
             Write-DcuLog "Outside the local window ($($config['WindowStart'])-$($config['WindowEnd']))." -Level INFO
             return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'OutsideWindow' -Mode 'Worker')
         }
@@ -306,7 +319,16 @@ function Invoke-Worker {
                     })
             }
             else {
+                # A scan that wrote no report proved nothing - killed, crashed,
+                # or refused without an armed capsule. Publishing Current here,
+                # and releasing the campaign on it, would send a host that still
+                # owes firmware to sleep for the night as "healthy".
+                if (-not (Test-Path -Path $catalogXml -PathType Leaf)) {
+                    Write-DcuLog "Scan produced no report (exit $scanExit); deferring (ScanFailed) with the campaign still armed." -Level WARN
+                    return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'ScanFailed' -Detail "dcu-cli /scan exit $scanExit; no report written" -Mode 'Worker')
+                }
                 Write-DcuLog "Scan produced no packages and no network signature (exit $scanExit); treating as current." -Level WARN
+                $null = Exit-DcuCampaign
                 return (Save-DcuOutcome -State $state -Result 'Current' -ExitCode 0 -Mode 'Worker')
             }
         }
@@ -316,6 +338,21 @@ function Invoke-Worker {
         $drivers  = @($plan['Drivers'])
         $held     = @($plan['Held'])
         $state['held'] = Get-DcuHeldSummary -Packages $held
+
+        # Campaign controls (locked 2026-12-05): firmware owed keeps the AC
+        # stay-awake baseline and the WU pause in force; the first scan that
+        # owes no firmware releases both. Drivers-only and held-only scans
+        # belong to the second case.
+        # The scan that found this firmware is the proof of debt, so it
+        # overrides the state heuristic: a stale or false Current must not
+        # keep the baseline and the WU pause released while a flash chain
+        # runs without them.
+        if ($firmware.Count -gt 0) {
+            $null = Enter-DcuCampaign -State $state -Config $config -Force
+        }
+        else {
+            $null = Exit-DcuCampaign
+        }
 
         $onAc      = [bool]$power['OnAc']
         $hasBattery = [bool]$power['HasBattery']
@@ -329,7 +366,14 @@ function Invoke-Worker {
                 $biosReason = 'NoAC'
             }
             elseif ($pending.Count -gt 0) {
-                # The restart we would issue must not race a pending WU reboot.
+                # E2, amended 2026-12-05: with the WU pause in force the run
+                # takes the servicing reboot itself instead of deferring it
+                # forever; the next boot's Worker continues the chain.
+                $takeover = Invoke-DcuServicingReboot -State $state -Config $config
+                if ($takeover -eq 'Issued') { return 0 }
+                if ($takeover -eq 'Fail') {
+                    return (Save-DcuOutcome -State $state -Result 'Failed' -Reason 'ServicingRebootLoop' -Detail 'servicing reboot budget for tonight exhausted and the host still owes one' -ExitCode 1 -Mode 'Worker')
+                }
                 $biosReady = $false
                 $biosReason = 'RebootPending'
             }
@@ -363,6 +407,83 @@ function Invoke-Worker {
     finally {
         Exit-DcuMutex
     }
+}
+
+# ==============================================================================
+# Campaign controls (locked 2026-12-05)
+# ==============================================================================
+# While firmware is owed the host keeps two temporary states: the AC stay-awake
+# baseline (so the window-open trigger finds it on across nights) and the WU
+# pause (so no WU activity can interrupt the install and no WU reboot can race
+# ours). Both are idempotent. The first scan that owes no firmware releases
+# both; the pause also lifts itself by expiry if that scan never runs. A host
+# whose state still says Current stays released until its state changes or the
+# operator passes -ArmCampaign.
+function Enter-DcuCampaign {
+    param($State, $Config, [switch]$Force)
+    $owed = $false
+    if ($Force) { $owed = $true }
+    elseif ([string]::IsNullOrWhiteSpace([string]$State['lastRunUtc'])) { $owed = $true }
+    elseif ([string]$State['result'] -ne 'Current') { $owed = $true }
+    if (-not $owed) {
+        Write-DcuLog 'Campaign: host is Current and scanned; baseline and WU pause stay released.'
+        return $false
+    }
+    if ($Config['CampaignPower']) { $null = Save-DcuCampaignPower }
+    $null = Set-DcuWuPause -Hours ([int]$Config['WuPauseHours'])
+    Write-DcuLog 'Campaign: stay-awake baseline and WU pause ensured.'
+    return $true
+}
+
+function Exit-DcuCampaign {
+    if (-not ((Test-DcuCampaignPowerActive) -or (Test-DcuWuPauseActive))) { return $false }
+    $null = Restore-DcuCampaignPower
+    $null = Clear-DcuWuPause
+    Write-DcuLog 'Campaign complete on this host: stay-awake baseline restored, WU pause cleared.' -Level SUCCESS
+    return $true
+}
+
+# ==============================================================================
+# Servicing reboot takeover (E2 amendment, locked 2026-12-05)
+# ==============================================================================
+# A genuine pending reboot used to defer the firmware lane forever on a laptop
+# its user never restarts. With the WU pause in force the run can take that
+# reboot itself, inside the window, on AC, and let the next boot's Worker
+# continue the chain - bounded per night so a servicing loop escalates instead
+# of cycling.
+function Invoke-DcuServicingReboot {
+    param($State, $Config)
+
+    if (-not (Test-DcuWuPauseActive)) {
+        $paused = Set-DcuWuPause -Hours ([int]$Config['WuPauseHours'])
+        if (-not $paused) {
+            Write-DcuLog 'Servicing reboot: WU pause could not be proven; deferring (RebootPending).' -Level ERROR
+            return 'Defer'
+        }
+    }
+
+    $max = [int]$Config['ServicingRebootMax']
+    if ($max -lt 1) { $max = 1 }
+    $tonight = (Get-Date).ToString('yyyy-MM-dd')
+    $count = 0
+    if ($null -ne $State['servicingReboot'] -and [string]$State['servicingReboot']['night'] -eq $tonight) {
+        $count = [int]$State['servicingReboot']['count']
+    }
+    if ($count -ge $max) {
+        Write-DcuLog "Servicing reboot: $count taken tonight and the host still owes one; escalating (ServicingRebootLoop)." -Level ERROR
+        return 'Fail'
+    }
+
+    $State['servicingReboot'] = @{ night = $tonight; count = ($count + 1) }
+    # State first, then the shutdown: /t 0 can kill this process before any
+    # later write. A phantom count only escalates earlier; it never flashes.
+    $null = Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'ServicingReboot' -Detail "servicing reboot taken by the fleet run (count $($count + 1)/$max tonight)" -Mode 'Worker'
+    if (-not (Request-DcuRestart -Comment 'DellFleet: restarting to complete pending servicing before a firmware update')) {
+        $State['servicingReboot']['count'] = $count
+        Save-DcuState -State $State
+        return 'Defer'
+    }
+    return 'Issued'
 }
 
 function Invoke-DcuFirmwareRun {
@@ -1051,7 +1172,7 @@ function Get-DcuFieldPassword {
 }
 
 function Invoke-Provision {
-    param([switch]$Clear)
+    param([switch]$Clear, [switch]$ArmCampaign)
 
     $config = Get-DcuConfig
     $state  = Read-DcuState
@@ -1072,6 +1193,12 @@ function Invoke-Provision {
             }
             return 0
         }
+
+        # Campaign controls ride on every agent contact (locked 2026-12-05):
+        # Provision runs during business hours, so this is where the stay-awake
+        # baseline and the WU pause are ensured for the coming night. Idempotent;
+        # -ArmCampaign forces them on regardless of state.
+        $null = Enter-DcuCampaign -State $state -Config $config -Force:$ArmCampaign
 
         $source = Get-DcuFieldPassword -FieldName ([string]$config['BiosPasswordField'])
         if ($source.Mode -eq 'unavailable') {
@@ -1145,5 +1272,5 @@ switch ($Mode) {
     'Publish'      { exit (Invoke-Publish) }
     'NetworkApply' { exit (Invoke-NetworkApply) }
     'AppSec'       { exit (Invoke-AppSec) }
-    'Provision'    { exit (Invoke-Provision -Clear:$Clear) }
+    'Provision'    { exit (Invoke-Provision -Clear:$Clear -ArmCampaign:$ArmCampaign) }
 }
