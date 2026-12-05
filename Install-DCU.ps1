@@ -372,7 +372,9 @@ function Test-VersionGeq {
 # ==============================================================================
 # Dell UpdateService registry probe
 # (HKLM:\SOFTWARE\DELL\UpdateService\Clients\CommandUpdate\Preferences\Settings).
-# Universal -> "C:\Program Files\Dell\CommandUpdate\"
+# AppCode does not tell you which folder was used: the Universal 5.7.2 package
+# registered "Classic" and installed under "C:\Program Files (x86)\Dell\
+# CommandUpdate\" on 2026-12-05 (DESKTOP-IOFP4SS), so callers probe both paths.
 function Get-InstalledDcu {
     $reg = 'HKLM:\SOFTWARE\DELL\UpdateService\Clients\CommandUpdate\Preferences\Settings'
     if (-not (Test-Path -Path $reg)) { return $null }
@@ -448,7 +450,13 @@ if ($dotNetVersion -and (Test-VersionGeq -Have $dotNetVersion -Need $MinDotNetVe
 Write-Log "Stage 2: Dell Command | Update $ExpectedDcuVersion"
 
 $dcu = Get-InstalledDcu
-if ($dcu -and $dcu.AppCode -eq 'Universal' -and $dcu.Version -and ($dcu.Version -eq $ExpectedDcuVersion)) {
+# Require the version AND a real dcu-cli.exe: AppCode does not decide the
+# install folder, and the Universal package registers "Classic" here.
+$dcuCliPresent = $false
+foreach ($candidate in @('C:\Program Files\Dell\CommandUpdate\dcu-cli.exe', 'C:\Program Files (x86)\Dell\CommandUpdate\dcu-cli.exe')) {
+    if (Test-Path -Path $candidate -PathType Leaf) { $dcuCliPresent = $true; break }
+}
+if ($dcu -and $dcuCliPresent -and $dcu.Version -and ($dcu.Version -eq $ExpectedDcuVersion)) {
     Write-Log "DCU $($dcu.Version) ($($dcu.AppCode)) already installed. Skipping." -Level SUCCESS
 } else {
     if ($dcu) {
