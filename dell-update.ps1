@@ -536,6 +536,16 @@ if (Test-DcuCliText $dcuCliLog 'incorrect BIOS Password') {
     Exit 1
 }
 
+# DCU's UserActivityMonitor launches the DUP and then aborts it when the console
+# or Windows Update is busy, writing this line and exiting 0. Nothing is
+# installed and nothing is staged, so the exit table would record a success and
+# the fleet would believe the host is patched. Measured 2026-12-05 on 5.7.2.
+if (Test-DcuCliText $dcuCliLog 'will get installed after UserActivity Completes') {
+    Write-Log "Installation interrupted by DCU user-activity monitoring: the update did not install and nothing was staged." -Level ERROR
+    Resume-AllBitLocker
+    Exit 1
+}
+
 # Translate the exit code per Dell's documented dcu-cli table.
 switch ($exitCode) {
     0 {

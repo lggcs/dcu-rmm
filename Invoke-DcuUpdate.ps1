@@ -373,7 +373,13 @@ function Invoke-DcuFirmwareRun {
     # also lets the exit-7 classifier tell "no credential" from "refused".
     $cred = Get-DcuPasswordMaterial -Config $Config
     $credArgs = $cred.Args
-    if ($cred.Mode -ne 'none' -and $cred.Mode -ne 'incomplete') {
+    # Record what this run supplied. Leaving an earlier 'provisioned' in place
+    # made a run that carried no credential publish as credentialed, which is
+    # the same false-current problem as a stale `applied` list.
+    if ($cred.Mode -eq 'none' -or $cred.Mode -eq 'incomplete') {
+        $State['biosPassword'] = 'absent'
+    }
+    else {
         $State['biosPassword'] = 'provisioned'
     }
 
@@ -507,6 +513,18 @@ function Invoke-DcuFirmwareRun {
         return (Save-DcuOutcome -State $State -Result 'Failed' -Reason 'RebootFailed' -Detail 'capsule staged; both restart attempts refused' -ExitCode 1 -Class 'firmware' -Mode 'Worker')
     }
 
+    # dcu-cli's UserActivityMonitor launches the DUP and aborts it when the
+    # console or Windows Update is busy, then exits 0 with the install queued.
+    # dell-update.ps1 turns that into exit 1, but the marker is checked before
+    # the success branch so an older engine cannot report it as Current. Nothing
+    # installed and nothing staged, so protection is resumed and the run defers.
+    if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('interrupted by DCU user-activity monitoring')) -ne '') {
+        $null = Restore-DcuHold
+        $State['holdArmed'] = $false
+        Write-DcuLog "DCU aborted the install while the machine was in use; nothing was installed." -Level WARN
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'UserActive' -Class 'firmware' -Mode 'Worker')
+    }
+
     if ($code -eq 0) {
         $null = Restore-DcuHold
         $State['holdArmed'] = $false
@@ -593,6 +611,14 @@ function Invoke-DcuDriverRun {
     }
     finally {
         Exit-DcuProcessHold
+    }
+
+    # Checked before the success branch: dcu-cli exits 0 when UserActivityMonitor
+    # aborts the install, and dell-update.ps1 turns that into exit 1 with this
+    # marker. Either way nothing was installed, so the run defers.
+    if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('interrupted by DCU user-activity monitoring')) -ne '') {
+        Write-DcuLog "DCU aborted the install while the machine was in use; nothing was installed." -Level WARN
+        return (Save-DcuOutcome -State $State -Result 'Deferred' -Reason 'UserActive' -Class 'driver' -Mode 'Worker')
     }
 
     if ($code -eq 0 -or $code -eq 3010) {
@@ -961,6 +987,13 @@ function Invoke-AppSec {
         }
         finally {
             Exit-DcuProcessHold
+        }
+
+        # Same guard as the driver class: UserActivityMonitor can abort an
+        # application install and still leave dcu-cli at exit 0.
+        if ((Find-DcuEngineMarker -LogPath $engineLog -Patterns @('interrupted by DCU user-activity monitoring')) -ne '') {
+            Write-DcuLog "DCU aborted the install while the machine was in use; nothing was installed." -Level WARN
+            return (Save-DcuOutcome -State $state -Result 'Deferred' -Reason 'UserActive' -Class 'application' -Mode 'AppSec')
         }
 
         if ($code -eq 0 -or $code -eq 3010) {

@@ -782,6 +782,10 @@ function Save-DcuOutcome {
     $State['result']    = $Result
     $State['reason']    = $Reason
     $State['detail']    = $Detail
+    # `applied` describes what this run installed. A deferral or a failure
+    # installed nothing, so a list left behind by an earlier run would read in
+    # the published state as a claim that those packages are current.
+    if ($Result -eq 'Deferred' -or $Result -eq 'Failed') { $State['applied'] = @() }
     # A deferral is the design working - outside the window, on battery, nothing
     # eligible - not a task failure. Task Scheduler records any non-zero exit as
     # a failed task, so an RMM alert keyed on LastTaskResult would fire on every
