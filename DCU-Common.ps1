@@ -34,6 +34,7 @@ $script:DcuScriptRoot = $PSScriptRoot
 $script:DcuRoot      = Join-Path $env:ProgramData 'DellFleet'
 $script:DcuStatePath = Join-Path $script:DcuRoot 'state.json'
 $script:DcuHoldPath  = Join-Path $script:DcuRoot 'hold.json'
+$script:DcuCampaignPowerPath = Join-Path $script:DcuRoot 'power-campaign.json'
 $script:DcuLogRoot   = Join-Path $env:SystemDrive 'Temp\DellUpdateLogs'
 $script:DcuRunStamp  = (Get-Date).ToString('yyyyMMdd-HHmmss')
 $script:DcuRunId     = ([guid]::NewGuid().ToString('n')).Substring(0, 12)
@@ -171,6 +172,11 @@ function Get-DcuConfig {
         ProbePort         = [int](Get-DcuSetting -Name 'dcuProbePort'   -Default '443')
         InstallNoDownload = ((Get-DcuSetting -Name 'dcuInstallNoDownload' -Default 'yes') -in @('yes', 'true', '1'))
         LogRetentionDays  = [int](Get-DcuSetting -Name 'dcuLogRetentionDays' -Default '14')
+        # Campaign controls (locked 2026-12-05). The defaults are the locked
+        # decisions; tenants change them through the same env-var surface.
+        CampaignPower      = ((Get-DcuSetting -Name 'dcuCampaignPower'      -Default 'yes') -in @('yes', 'true', '1'))
+        WuPauseHours       = [int](Get-DcuSetting -Name 'dcuWuPauseHours'       -Default '72')
+        ServicingRebootMax = [int](Get-DcuSetting -Name 'dcuServicingRebootMax' -Default '2')
     }
 }
 
@@ -348,11 +354,12 @@ function Get-DcuBitLockerFlashBlock {
 }
 
 function Request-DcuRestart {
+    param([string]$Comment = 'DellFleet: restarting to flash a staged BIOS update')
     $exe = Join-Path $env:SystemRoot 'System32\shutdown.exe'
-    & $exe /r /t 0 /f /d p:2:4 /c 'DellFleet: restarting to flash a staged BIOS update' 2>$null | Out-Null
+    & $exe /r /t 0 /f /d p:2:4 /c $Comment 2>$null | Out-Null
     $code = $LASTEXITCODE
     if ($code -eq 0) {
-        Write-DcuLog 'Restart issued (shutdown /r /t 0 /f) for the staged flash.' -Level SUCCESS
+        Write-DcuLog "Restart issued (shutdown /r /t 0 /f): $Comment" -Level SUCCESS
     }
     else {
         Write-DcuLog "Restart request failed: shutdown exit $code." -Level ERROR
@@ -579,6 +586,175 @@ function Set-DcuHoldExpiry {
 }
 
 # ==============================================================================
+# Campaign stay-awake baseline (AC only)
+# ==============================================================================
+# The run-scoped hold above keeps one run awake. The campaign baseline keeps the
+# host awake across nights so the window-open trigger actually finds it on: a
+# sleeping laptop never starts the Worker, and wake timers are deliberately not
+# built. AC indices only - a stay-awake laptop in a backpack on battery is a
+# thermal hazard and burns the battery the firmware AC gate depends on. Unlike
+# the WU pause it has no expiry, so the release path (the first scan that owes
+# no firmware) owns it.
+function Save-DcuCampaignPower {
+    if (Test-DcuCampaignPowerActive) { return $true }
+    $scheme = Get-DcuActiveScheme
+    if (-not $scheme) {
+        Write-DcuLog "Campaign power: no active power scheme resolved; cannot arm." -Level ERROR
+        return $false
+    }
+    $targets = Get-DcuHoldTargets
+    $entries = @()
+    foreach ($t in $targets) {
+        $ac = Get-DcuPowerSettingValue -Scheme $scheme -Sub $t['Sub'] -Setting $t['Setting'] -Kind 'ACSettingIndex'
+        $entries += @{ sub = $t['Sub']; setting = $t['Setting']; name = $t['Name']; ac = $ac }
+    }
+
+    $null = & powercfg -attributes $script:DcuSubButtons $script:DcuLidAction -ATTRIB_HIDE 2>$null
+
+    $writes = 0
+    foreach ($t in $targets) {
+        & powercfg /setacvalueindex SCHEME_CURRENT $t['Sub'] $t['Setting'] 0 2>$null
+        if ($LASTEXITCODE -eq 0) { $writes++ }
+    }
+    $null = & powercfg /setactive SCHEME_CURRENT 2>$null
+
+    # Readback is the proof. On failure the snapshot goes straight back so the
+    # baseline never half-applies.
+    $ok = $true
+    foreach ($t in $targets) {
+        $ac = Get-DcuPowerSettingValue -Scheme $scheme -Sub $t['Sub'] -Setting $t['Setting'] -Kind 'ACSettingIndex'
+        if ($null -eq $ac -or [int]$ac -ne 0) {
+            Write-DcuLog "Campaign power readback failed for $($t['Name']) AC (value $ac)." -Level ERROR
+            $ok = $false
+        }
+    }
+    if (-not $ok) {
+        foreach ($e in $entries) {
+            $path = "HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\$scheme\$($e['sub'])\$($e['setting'])"
+            if ($null -ne $e['ac']) { & powercfg /setacvalueindex $scheme $e['sub'] $e['setting'] ([int]$e['ac']) 2>$null }
+            elseif (Test-Path -Path $path) { Remove-ItemProperty -Path $path -Name 'ACSettingIndex' -ErrorAction SilentlyContinue }
+        }
+        $null = & powercfg /setactive $scheme 2>$null
+        return $false
+    }
+
+    $campaign = @{
+        schemaVersion = $script:DcuSchemaVersion
+        scheme        = $scheme
+        entries       = $entries
+        appliedUtc    = ConvertTo-DcuUtcString (Get-Date)
+        owner         = 'Invoke-DcuUpdate'
+    }
+    Write-DcuJsonFile -Path $script:DcuCampaignPowerPath -Object $campaign -Depth 8
+    Write-DcuLog "Campaign stay-awake baseline armed on AC (scheme $scheme, $writes/4 writes accepted)."
+    return $true
+}
+
+function Restore-DcuCampaignPower {
+    if (-not (Test-DcuCampaignPowerActive)) { return $true }
+    $campaign = Read-DcuJsonFile -Path $script:DcuCampaignPowerPath
+    if ($null -eq $campaign) {
+        Write-DcuLog "power-campaign.json unreadable; deleting it and leaving the AC settings as they are." -Level WARN
+        Remove-Item -Path $script:DcuCampaignPowerPath -Force -ErrorAction SilentlyContinue
+        return $false
+    }
+    $scheme = [string]$campaign['scheme']
+    $entries = @($campaign['entries'])
+    foreach ($e in $entries) {
+        if ($null -eq $e) { continue }
+        $path = "HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\$scheme\$($e['sub'])\$($e['setting'])"
+        if ($null -ne $e['ac']) { & powercfg /setacvalueindex $scheme $e['sub'] $e['setting'] ([int]$e['ac']) 2>$null }
+        elseif (Test-Path -Path $path) { Remove-ItemProperty -Path $path -Name 'ACSettingIndex' -ErrorAction SilentlyContinue }
+    }
+    $null = & powercfg /setactive $scheme 2>$null
+    Remove-Item -Path $script:DcuCampaignPowerPath -Force -ErrorAction SilentlyContinue
+    Write-DcuLog "Campaign stay-awake baseline restored (scheme $scheme, $($entries.Count) entries)."
+    return $true
+}
+
+function Test-DcuCampaignPowerActive {
+    return (Test-Path -Path $script:DcuCampaignPowerPath -PathType Leaf)
+}
+
+# ==============================================================================
+# Windows Update pause (campaign-scoped, self-expiring)
+# ==============================================================================
+# Both measured Windows Update hazards are removed by one state: DCU aborts a
+# BIOS install while WU activity runs (ActivityInterrupt), and a WU reboot owed
+# at flash time cannot be raced (RebootPending). The expiry timestamp is the
+# backstop: a pause whose clearing never runs still lifts itself, the same way
+# the BitLocker reboot count does. Applied while firmware is owed, cleared when
+# a scan proves none is.
+$script:DcuWuSettingsKey = 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'
+$script:DcuWuPauseNames = @(
+    'PauseUpdatesStartTime', 'PauseUpdatesExpiryTime',
+    'PauseFeatureUpdatesStartTime', 'PauseFeatureUpdatesEndTime',
+    'PauseQualityUpdatesStartTime', 'PauseQualityUpdatesEndTime'
+)
+
+function Set-DcuWuPause {
+    param([int]$Hours = 72)
+    if ($Hours -lt 1) { $Hours = 1 }
+    $start  = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $expiry = (Get-Date).AddHours($Hours).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    try {
+        if (-not (Test-Path -Path $script:DcuWuSettingsKey)) {
+            $null = New-Item -Path $script:DcuWuSettingsKey -Force -ErrorAction Stop
+        }
+        Set-ItemProperty -Path $script:DcuWuSettingsKey -Name 'PauseUpdatesStartTime'  -Value $start  -ErrorAction Stop
+        Set-ItemProperty -Path $script:DcuWuSettingsKey -Name 'PauseUpdatesExpiryTime' -Value $expiry -ErrorAction Stop
+        foreach ($name in @('PauseFeatureUpdatesStartTime', 'PauseQualityUpdatesStartTime')) {
+            Set-ItemProperty -Path $script:DcuWuSettingsKey -Name $name -Value $start -ErrorAction SilentlyContinue
+        }
+        foreach ($name in @('PauseFeatureUpdatesEndTime', 'PauseQualityUpdatesEndTime')) {
+            Set-ItemProperty -Path $script:DcuWuSettingsKey -Name $name -Value $expiry -ErrorAction SilentlyContinue
+        }
+    }
+    catch {
+        Write-DcuLog "WU pause write failed: $($_.Exception.Message)" -Level ERROR
+        return $false
+    }
+    if (-not (Test-DcuWuPauseActive)) {
+        Write-DcuLog "WU pause readback failed; the pause is not in force." -Level ERROR
+        return $false
+    }
+    Write-DcuLog "Windows Update paused until $expiry (UX registry pause, self-expiring)."
+    return $true
+}
+
+function Clear-DcuWuPause {
+    if (-not (Test-Path -Path $script:DcuWuSettingsKey)) { return $true }
+    try {
+        foreach ($name in $script:DcuWuPauseNames) {
+            Remove-ItemProperty -Path $script:DcuWuSettingsKey -Name $name -ErrorAction SilentlyContinue
+        }
+    }
+    catch {
+        Write-DcuLog "WU pause clear failed: $($_.Exception.Message)" -Level ERROR
+        return $false
+    }
+    if (Test-DcuWuPauseActive) {
+        Write-DcuLog "WU pause still reads active after the clear; not lifted." -Level ERROR
+        return $false
+    }
+    Write-DcuLog 'Windows Update pause cleared.'
+    return $true
+}
+
+function Test-DcuWuPauseActive {
+    try {
+        if (-not (Test-Path -Path $script:DcuWuSettingsKey)) { return $false }
+        $keyObj = Get-ItemProperty -Path $script:DcuWuSettingsKey -ErrorAction SilentlyContinue
+        $expiryText = [string](Get-PropertySafe $keyObj 'PauseUpdatesExpiryTime')
+        if ([string]::IsNullOrWhiteSpace($expiryText)) { return $false }
+        $expiry = ConvertFrom-DcuUtcString $expiryText
+        if ($null -eq $expiry) { return $false }
+        return ((Get-Date).ToUniversalTime() -lt $expiry.ToUniversalTime())
+    }
+    catch { return $false }
+}
+
+# ==============================================================================
 # Single runner
 # ==============================================================================
 function Enter-DcuMutex {
@@ -696,6 +872,7 @@ function New-DcuState {
         installed      = @{ dcu = ''; appCode = ''; bios = '' }
         power          = @{ onAc = $false; batteryPercent = $null; hasBattery = $false }
         pendingReboot  = @()
+        servicingReboot = @{ night = ''; count = 0 }
         biosPassword   = 'absent'
         catalogDate    = ''
         provenance     = @{
