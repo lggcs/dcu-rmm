@@ -1,6 +1,6 @@
 # Dell laptop updates, explained simply
 
-This folder contains a small set of PowerShell scripts that keep Dell laptops up to date without a technician logging into each one.
+This project contains a small set of PowerShell scripts that keep Dell laptops up to date without a technician logging into each one.
 
 ## What it does
 

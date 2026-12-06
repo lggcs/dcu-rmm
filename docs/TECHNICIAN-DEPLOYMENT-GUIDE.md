@@ -6,7 +6,7 @@ behavior of the scripts in this folder, the NinjaOne wiring, the failure
 reasons you will see, and the operational rules that keep a BIOS flash from
 turning into a site visit.
 
-Read `README.md` first for the file layout and design summary. Read
+Read `../README.md` first for the file layout and design summary. Read
 `FLEET-DEPLOYMENT-PLAN.md` at the workspace root for the full design
 contract and the test matrix.
 
