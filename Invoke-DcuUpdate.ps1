@@ -17,7 +17,7 @@
       NetworkApply  Operator-invoked apply of one held category (network or
                     storage) with the reconnect guard armed.
       AppSec        Operator/scheduled lane for Dell security advisories:
-                    -updateType application -updateDeviceCategory security.
+                    -updateType application at dcuUpdateSeverity.
       Provision     Agent-launched: read the BIOS password from the Ninja
                     secure field, generate the encrypted pair and cache it for
                     the task-spawned Worker. -Clear removes the cache;

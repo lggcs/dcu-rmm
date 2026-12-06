@@ -14,6 +14,13 @@ OptiPlex 3000): BIOS 1.43.0 staged, restart issued by the wrapper, flashed, and
 `-Mode Verify` then read `Current`. The authoring host has no `pwsh`, so nothing
 here is linted - each change is parsed and run on the bench before it ships.
 
+## Documentation
+
+- `docs/ELI5.md` - plain-language explainer for non-technical readers.
+- `docs/TECHNICIAN-DEPLOYMENT-GUIDE.md` - install, NinjaOne wiring,
+  configuration, troubleshooting, gotchas, and best practices.
+- `docs/END-USER-GUIDE.md` - what laptop users see and what they need to do.
+
 ## Files
 
 | File | Role |
@@ -60,7 +67,7 @@ The payload installers are git-ignored and ship by file copy, not by git.
 | `Publish` | `state.json` to four Ninja custom fields and the status card. | no |
 | `NetworkApply` | Assisted lane: applies one held category (`-Category network|storage`) with the reconnect guard armed. | yes |
 | `AppSec` | Security-advisory lane: scan, then apply `-updateType application` at `dcuUpdateSeverity` (dcu-cli has no `security` device category, so severity is the selector). | yes |
-| `Provision` | Agent-launched: read the BIOS password from the Ninja secure field, generate the encrypted pair, cache it for the task-spawned Worker. `-Clear` removes the cache. | yes |
+| `Provision` | Agent-launched: read the BIOS password from the Ninja secure field, generate the encrypted pair, cache it for the task-spawned Worker. `-Clear` removes the cache; `-ArmCampaign` arms the campaign baseline and WU pause. | yes |
 
 `Worker` and `Verify` are what the tasks call. Everything else is operator- or
 Ninja-side.
@@ -69,8 +76,8 @@ Ninja-side.
 
 | Code | Meaning | Ninja action |
 |---|---|---|
-| 0 | Current, or Deferred (the design working: outside the window, on battery, nothing eligible) | none |
-| 1 | Failed. `state.reason` says why | ticket |
+| 0 | Current, or Deferred (the design working: outside the window, on battery, nothing eligible, busy, activity interrupt, DCMS down, scan failed, held by policy, password missing, servicing reboot) | none |
+| 1 | Failed. `state.reason` says why (`EngineError`, `FlashNotLanded`, `RebootFailed`, `BiosPasswordRejected`, `ServicingRebootLoop`, ...) | ticket |
 | 2 | DCU missing and bootstrap failed | ticket |
 | 3010 | Staged, reboot required | reboot policy |
 
@@ -111,6 +118,10 @@ installing process's environment.
 | `dcuProbePort` | `443` | Probe port |
 | `dcuInstallNoDownload` | `yes` | Bundle-first bootstrap from `-Root` |
 | `dcuAllowReboot` | `no` | Reserved and not consulted: the firmware path restarts the host itself when it stages inside the window |
+| `dcuLogRetentionDays` | `14` | Run artifacts older than this are pruned on the Worker path |
+| `dcuCampaignPower` | `yes` | Arm the AC stay-awake baseline while firmware is owed |
+| `dcuWuPauseHours` | `72` | Windows Update UX pause while the campaign is armed; self-expiring |
+| `dcuServicingRebootMax` | `2` | Servicing reboots the run may take per night before escalating |
 
 ## BIOS credential
 
@@ -181,6 +192,26 @@ category `security` is **not** a valid `-updateDeviceCategory` value (dcu-cli
 filter only decides whether to run. Trigger it from NinjaOne or by hand; it is
 not in the two SYSTEM tasks.
 
+## Campaign
+
+While firmware is owed, the run can keep the host awake on AC and pause
+Windows Update until the flash lands.
+
+- `-Mode Provision -ArmCampaign` arms it now. The Worker also enters it on a
+  scan that proves firmware is owed, and on a daytime trigger when
+  `state.result` is not `Current`.
+- The baseline snapshots the AC index of `STANDBYIDLE`, `HIBERNATEIDLE`,
+  `DISKIDLE` and `LIDACTION`, sets them to stay awake, verifies by registry
+  readback and writes `power-campaign.json`. DC indices and critical-battery
+  hibernate are untouched.
+- The Windows Update UX pause is set for `dcuWuPauseHours` (default 72 h) and
+  expires on its own if the restore never runs.
+- The first scan that proves no firmware is owed restores the baseline, clears
+  the pause and deletes `power-campaign.json`. A deferral, including
+  `ScanFailed`, leaves the campaign armed.
+- If a servicing reboot is also owed, the run takes it in-window on AC, at most
+  `dcuServicingRebootMax` per night, then `Failed(ServicingRebootLoop)`.
+
 ## Flash transaction
 
 Staging is the irreversible act: once the DUP runs, any boot flashes the
@@ -239,7 +270,7 @@ not retried three times).
 
 | Task | Triggers | Mode |
 |---|---|---|
-| `DellFleet-Run` | startup, logon, Kernel-Power 105, TaskScheduler 108, every 4 h with 30 min random delay | `Worker` |
+| `DellFleet-Run` | startup, logon, Kernel-Power 105, TaskScheduler 108, every 4 h with 30 min random delay, daily at `dcuWindowStart` | `Worker` |
 | `DellFleet-Verify` | startup + 2 min, Kernel-Power 105, TaskScheduler 108 | `Verify` |
 
 `Register-DcuTasks.ps1` also enables `Microsoft-Windows-TaskScheduler/Operational`;
@@ -278,7 +309,7 @@ shipping this build:
   before the restart call; the next run must find the capsule armed and restart
   again rather than report `Current`.
 
-## Bench findings (2026-12-04, DESKTOP-JCV2S6D / Latitude E7470)
+## Bench findings (2026-12-04, Latitude E7470)
 
 Measured on the host, not assumed:
 
@@ -309,7 +340,7 @@ Measured on the host, not assumed:
   there is indistinguishable from a network failure. The Worker scans
   unfiltered; only the engine's log-sniffed 500 path depends on the marker.
 
-## Bench findings (2026-12-04, DESKTOP-U0S7VCB / OptiPlex 3000)
+## Bench findings (2026-12-04, OptiPlex 3000)
 
 The firmware chain, end to end on hardware rather than in pieces:
 
@@ -359,6 +390,16 @@ The firmware chain, end to end on hardware rather than in pieces:
   schedule because a staged capsule flashes at the next boot regardless.
 - The 12 h staged escalation is a Ninja-side condition on published fields, not
   timer logic in the script.
+- DCU's UserActivityMonitor can abort an install while Windows Update runs and
+  still exit 0. The wrapper records `Deferred(ActivityInterrupt)`; DCU queues
+  the install, and whether that queue re-fires on its own is not verified.
+- A scan that writes no parseable report is `Deferred(ScanFailed)`, never
+  `Current`, and it does not release the campaign. The next run rescans.
+- The servicing-reboot takeover is code-reviewed and bounded per night, but it
+  has not been observed firing live; the end-to-end campaign host owed no
+  reboot when it flashed.
+- `state.applied` describes the last run that applied or staged something, so a
+  deferred run can carry a stale list. Read `result` and `reason` together.
 
 ## Deviations from the plan
 
@@ -370,3 +411,8 @@ The firmware chain, end to end on hardware rather than in pieces:
    this ordering removes.
 3. `catalogDate` is the mtime date of the report DCU wrote, not a vendor
    publication date; no verified catalog attribute exists yet.
+4. The campaign baseline, the Windows Update pause and the servicing-reboot
+   takeover were added after the first plan revision. They are described in
+   section 5 of the plan and in `## Campaign` above.
+5. `-ArmCampaign` is a Provision-only switch, so an operator can start a
+   campaign without waiting for a scan to prove firmware is owed.

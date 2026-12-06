@@ -5,7 +5,7 @@
     Dell Command | Update CLI, and restarts the host to complete the flash.
 
 .DESCRIPTION
-    Run after Install-DCU.ps1 has placed DCU 5.7.0 (Universal) on the host.
+    Run after Install-DCU.ps1 has placed DCU 5.7.2 (Universal) on the host.
       1) Locates dcu-cli.exe via the Dell UpdateService registry key.
          Universal -> C:\Program Files\Dell\CommandUpdate\;
          Classic  -> C:\Program Files (x86)\Dell\CommandUpdate\.
