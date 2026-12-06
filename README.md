@@ -6,7 +6,7 @@ PowerShell 5.1 / ISE, ASCII only, no external modules.
 The scheduled task does the work. NinjaOne only triggers a run and reads the
 result, so an agent timeout or a closed session cannot abort an update.
 
-Design contract lives in `../FLEET-DEPLOYMENT-PLAN.md`. This folder is the
+Design contract lives in `FLEET-DEPLOYMENT-PLAN.md`. This folder is the
 implementation; where the two differ, the differences are listed at the bottom.
 
 Parsed and exercised end to end on a Windows bench host (2026-12-04, PS 5.1,
@@ -16,6 +16,7 @@ here is linted - each change is parsed and run on the bench before it ships.
 
 ## Documentation
 
+- `FLEET-DEPLOYMENT-PLAN.md` - design contract, edge cases, and test matrix.
 - `docs/ELI5.md` - plain-language explainer for non-technical readers.
 - `docs/TECHNICIAN-DEPLOYMENT-GUIDE.md` - install, NinjaOne wiring,
   configuration, troubleshooting, gotchas, and best practices.
